@@ -1,0 +1,17 @@
+[package]
+name = "fontcapsule"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+license = "MIT"
+description = "Bounded archive format for synthetic design-unit outlines"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "fontcapsule"
+path = "src/main.rs"
+
+[profile.release]
+overflow-checks = true

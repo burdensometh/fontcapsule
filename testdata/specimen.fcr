@@ -1,0 +1,29 @@
+# Original synthetic outlines in design coordinates.
+units 1000
+compound 30
+part 20 1250 -1000 -8 9
+part 11 1000 1000 -1 -1
+end
+empty 7
+outline 11
+M -5 1
+L 7 -3
+Q 12 9 0 11
+C -4 19 -12 10 -9 1
+Z
+M 20 20
+L 28 20
+L 20 24
+Z
+end
+compound 20
+part 11 -500 1500 10 -2
+part 7 1000 1000 0 0
+end
+outline 5
+M 0 0
+L 10 0
+L 10 12
+L 0 12
+Z
+end
