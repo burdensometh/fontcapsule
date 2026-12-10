@@ -11,8 +11,11 @@ use std::str::FromStr;
 
 pub struct Arguments {
     positionals: VecDeque<OsString>,
-    options: BTreeMap<String, Option<OsString>>,
+    options: BTreeMap<String, Vec<Option<OsString>>>,
 }
+
+/// Options that may be supplied more than once.
+const REPEATABLE_OPTIONS: &[&str] = &["source", "sources"];
 
 impl Arguments {
     pub fn parse(mut tokens: impl Iterator<Item = OsString>) -> Result<Self> {
@@ -35,7 +38,8 @@ impl Arguments {
             };
             let value = match key {
                 "strict" | "details" | "causes" | "normalized" | "even-odd" | "reject-zero-area"
-                | "reject-stationary" => None,
+                | "reject-stationary" | "preserve-namespaces" | "preserve-sources"
+                | "preserve-origins" | "namespace-merge" | "with-provenance" => None,
                 _ => {
                     let value = tokens.next().filter(|value| {
                         !value.to_str().is_some_and(|text| text.starts_with("--"))
@@ -43,9 +47,11 @@ impl Arguments {
                     Some(value.ok_or_else(|| input(format!("missing value for --{key}")))?)
                 }
             };
-            if options.insert(key.to_owned(), value).is_some() {
+            let entry = options.entry(key.to_owned()).or_insert_with(Vec::new);
+            if !REPEATABLE_OPTIONS.contains(&key) && !entry.is_empty() {
                 return Err(input(format!("duplicate option --{key}")));
             }
+            entry.push(value);
         }
         Ok(Self { positionals, options })
     }
@@ -68,6 +74,27 @@ impl Arguments {
     pub fn id(&mut self) -> Result<u32> {
         let token = self.positional("glyph ID")?;
         parse_id(token.to_str().ok_or_else(|| input("invalid glyph ID"))?)
+    }
+
+    pub fn text(&mut self, label: &str) -> Result<String> {
+        let token = self.positional(label)?;
+        token
+            .into_string()
+            .map_err(|_| input(format!("{label} requires a UTF-8 value")))
+    }
+
+    pub fn remaining_strings(&mut self, maximum: usize) -> Result<Vec<String>> {
+        if self.positionals.len() > maximum {
+            return Err(Fault::new(Code::Budget, "too many positional arguments"));
+        }
+        self.positionals
+            .drain(..)
+            .map(|token| {
+                token
+                    .into_string()
+                    .map_err(|_| input("positional arguments must be UTF-8"))
+            })
+            .collect()
     }
 
     pub fn target_units(&mut self) -> Result<u16> {
@@ -93,9 +120,29 @@ impl Arguments {
     }
 
     fn value(&mut self, key: &str) -> Result<Option<String>> {
-        self.options.remove(key).flatten().map(|value| {
-            value.into_string().map_err(|_| input(format!("--{key} requires a UTF-8 value")))
-        }).transpose()
+        self.options
+            .remove(key)
+            .and_then(|values| values.into_iter().next().flatten())
+            .map(|value| {
+                value.into_string().map_err(|_| input(format!("--{key} requires a UTF-8 value")))
+            })
+            .transpose()
+    }
+
+    /// Remove a repeatable string option and return every supplied value in order.
+    pub fn values(&mut self, key: &str) -> Result<Vec<String>> {
+        let Some(values) = self.options.remove(key) else {
+            return Ok(Vec::new());
+        };
+        values
+            .into_iter()
+            .map(|value| match value {
+                Some(value) => value
+                    .into_string()
+                    .map_err(|_| input(format!("--{key} requires UTF-8 values"))),
+                None => Err(input(format!("--{key} requires a value"))),
+            })
+            .collect()
     }
 
     pub fn number<T: FromStr>(&mut self, key: &str, default: T) -> Result<T> {

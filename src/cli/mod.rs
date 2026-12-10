@@ -3,13 +3,14 @@ mod report;
 
 use args::Arguments;
 use fontcapsule::authoring::{
-    assemble, convert_units, encode_package, extract, publish_file, read_recipe, write_recipe,
-    AssemblyLimits, DuplicatePolicy, EncodeLimits, ExtractLimits, PackageSpec, RecipeLimits,
-    UnitLimits,
+    assemble, convert_units, encode_package, extract, merge_packages, publish_file, read_recipe,
+    source_referrers, write_recipe, AssemblyLimits, DuplicatePolicy, EncodeLimits,
+    ExtractLimits, MergeLimits, PackageSpec, RecipeLimits, ReferrerLimits, UnitLimits,
 };
 use fontcapsule::decode::{DecodeLimits, LayoutLimits, Package, PayloadMeter};
 use fontcapsule::preview::{render_glyph, render_sheet, GlyphOptions, SheetOptions};
-use fontcapsule::resolve::{dependencies, expand, impact, DependencyLimits, ImpactLimits};
+use fontcapsule::provenance::ProvenanceLimits;
+use fontcapsule::resolve::{dependencies, expand, impact, ImpactLimits};
 use fontcapsule::validate::{
     audit, compare, plan_selection, sample, CauseLimits, CompareLimits, GeometryMode, SampleLimits,
     SamplingOptions, Selection,
@@ -18,6 +19,7 @@ use fontcapsule::wire::{Code, Fault, Result};
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{Cursor, Write};
+use std::path::{Path, PathBuf};
 
 type FilePackage = Package<File>;
 
@@ -40,6 +42,11 @@ FontCapsule | synthetic outline archive
   sample PACKAGE ID --at X,Y;X,Y [--tolerance-milli N] [--even-odd]
   slice PACKAGE OUTPUT --ids ID,...
   assemble OUTPUT PACKAGE... [--reuse-identical]
+  merge OUTPUT NAME=PATH [NAME=PATH...] [--provenance-bytes N]
+    (aliases: fuse, bind, namespace-merge; plain PATH uses its file stem as NAME)
+  provenance PACKAGE [--provenance-bytes N]   (aliases: sources, origins, mapping)
+  origin PACKAGE SOURCE ORIGINAL_ID           (alias: find-origin)
+  referrers PACKAGE SOURCE ORIGINAL_ID        (aliases: refs, backrefs)
   units PACKAGE TARGET_UNITS OUTPUT
   compare LEFT RIGHT [--ids ID,...] [--normalized]
 
@@ -76,6 +83,14 @@ pub fn run(args: impl Iterator<Item = OsString>, output: &mut impl Write) -> Res
         "sample" => sample_points(args, output),
         "slice" => slice(args, output),
         "assemble" => assemble_sources(args, output),
+        "merge" | "fuse" | "bind" | "namespace-merge" | "provenance-merge" => {
+            merge_named_sources(args, output)
+        }
+        "provenance" | "sources" | "origins" | "origin-map" | "mapping" => {
+            provenance_list(args, output)
+        }
+        "origin" | "find-origin" | "resolve-origin" | "source-id" => origin_lookup(args, output),
+        "referrers" | "refs" | "backrefs" | "who-references" => referrers_query(args, output),
         "units" => convert_design_units(args, output),
         "compare" => compare_two(args, output),
         _ => Err(Fault::new(Code::Input, format!("unknown command {command}"))),
@@ -396,6 +411,17 @@ fn sample_points(mut args: Arguments, output: &mut impl Write) -> Result<i32> {
 }
 
 fn assemble_sources(mut args: Arguments, output: &mut impl Write) -> Result<i32> {
+    // A namespace-preserving merge is the provenance-aware assembly mode: route the
+    // same positional `OUTPUT PACKAGE...` shape (plain paths get stem names) into
+    // the merge implementation instead of the shared-namespace assembler.
+    if args.flag("preserve-namespaces")
+        || args.flag("preserve-sources")
+        || args.flag("preserve-origins")
+        || args.flag("namespace-merge")
+        || args.flag("with-provenance")
+    {
+        return merge_named_sources(args, output);
+    }
     let target = args.path("output package")?;
     let defaults = AssemblyLimits::default();
     let contributors = args.number("contributors", defaults.contributors)?;
@@ -425,6 +451,192 @@ fn assemble_sources(mut args: Arguments, output: &mut impl Write) -> Result<i32>
     let receipt = publish_file(&target, &result.bytes)?;
     report::assembly(output, &result)?;
     report::published(output, "assembly", &receipt, result.origins.len())?;
+    Ok(OK)
+}
+
+fn parse_source_spec(spec: &str) -> Result<(String, PathBuf)> {
+    if let Some((name, path)) = spec.split_once('=') {
+        if !valid_source_name(name) {
+            return Err(input(format!("invalid source name {name:?}; use NAME=PATH")));
+        }
+        if path.is_empty() {
+            return Err(input("source path must follow NAME="));
+        }
+        return Ok((name.to_owned(), PathBuf::from(path)));
+    }
+    if let Some((name, path)) = spec.split_once(':') {
+        if valid_source_name(name) && Path::new(path).is_file() {
+            return Ok((name.to_owned(), PathBuf::from(path)));
+        }
+    }
+    let path = PathBuf::from(spec);
+    let name = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .filter(|name| valid_source_name(name))
+        .ok_or_else(|| input(format!("source {spec} needs NAME=PATH or a UTF-8 file name")))?;
+    Ok((name.to_owned(), path))
+}
+
+fn valid_source_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 256
+        && name != "."
+        && name != ".."
+        && !name.contains('/')
+        && !name.contains('\\')
+        && name.chars().all(|ch| !ch.is_control())
+}
+
+/// Expand a `--source` value, accepting either one `NAME=PATH` spec or a
+/// comma-separated list of specs. A value whose comma fragments do not all parse
+/// as specs is kept whole (so paths containing commas still work).
+fn expand_source_option(value: &str) -> Vec<String> {
+    if !value.contains(',') {
+        return vec![value.to_owned()];
+    }
+    let fragments = value.split(',').collect::<Vec<_>>();
+    if fragments.len() > 1 && fragments.iter().all(|fragment| parse_source_spec(fragment).is_ok()) {
+        fragments.into_iter().map(str::to_owned).collect()
+    } else {
+        vec![value.to_owned()]
+    }
+}
+
+fn merge_named_sources(mut args: Arguments, output: &mut impl Write) -> Result<i32> {
+    let target = args.path("output package")?;
+    let defaults = MergeLimits::default();
+    let contributors = args.number("contributors", defaults.contributors)?;
+    let mut specs = args.remaining_strings(contributors)?;
+    // Repeatable `--source NAME=PATH` (and the `--sources` alias) supplements the
+    // positional `NAME=PATH` specifications; a comma-separated list is accepted too.
+    for value in args.values("source")? {
+        specs.extend(expand_source_option(&value));
+    }
+    for value in args.values("sources")? {
+        specs.extend(expand_source_option(&value));
+    }
+    // Accepted for callers routing through `assemble --preserve-namespaces`; the
+    // namespace merge never deduplicates equal IDs, so the policy flag is inert.
+    args.flag("reuse-identical");
+    if specs.len() < 2 {
+        return Err(input("merge needs at least two NAME=PATH source specifications"));
+    }
+    let read_limits = args.decode_limits()?;
+    let mut encode = defaults.encode;
+    encode.package_bytes = args.number("output-bytes", encode.package_bytes)?;
+    let mut provenance = defaults.provenance;
+    provenance.section_bytes =
+        args.number("provenance-bytes", provenance.section_bytes)?;
+    let limits = MergeLimits {
+        contributors,
+        definitions: args.number("definitions", defaults.definitions)?,
+        source_bytes: args.number("source-bytes", defaults.source_bytes)?,
+        provenance,
+        encode,
+        audit: args.audit_limits()?,
+        referrers: defaults.referrers,
+    };
+    args.finish()?;
+
+    let mut names = Vec::with_capacity(specs.len());
+    let mut paths = Vec::with_capacity(specs.len());
+    for spec in &specs {
+        let (name, path) = parse_source_spec(spec)?;
+        names.push(name);
+        paths.push(path);
+    }
+    let mut packages = Vec::with_capacity(paths.len());
+    for path in &paths {
+        packages.push(Package::open_file(path, read_limits)?);
+    }
+    let result = merge_packages(&mut packages, &names, limits)?;
+    let receipt = publish_file(&target, &result.bytes)?;
+    report::merge(output, &result)?;
+    report::published(output, "merge", &receipt, result.records)?;
+    Ok(OK)
+}
+
+fn provenance_list(mut args: Arguments, output: &mut impl Write) -> Result<i32> {
+    let source = args.path("input package")?;
+    let read_limits = args.decode_limits()?;
+    let default_prov = ProvenanceLimits::default();
+    let provenance_limits = ProvenanceLimits {
+        section_bytes: args.number("provenance-bytes", default_prov.section_bytes)?,
+        ..default_prov
+    };
+    args.finish()?;
+
+    let mut package = Package::open_file(&source, read_limits)?;
+    let provenance = package
+        .provenance_with_limits(&provenance_limits)?
+        .ok_or_else(|| Fault::new(Code::Missing, "package carries no source provenance section"))?;
+    report::provenance(output, &provenance)?;
+    Ok(OK)
+}
+
+fn origin_lookup(mut args: Arguments, output: &mut impl Write) -> Result<i32> {
+    let source_path = args.path("input package")?;
+    let source_name = args.text("source name")?;
+    let original_id = args.id()?;
+    let read_limits = args.decode_limits()?;
+    args.finish()?;
+
+    let mut package = Package::open_file(&source_path, read_limits)?;
+    let provenance = package
+        .provenance()?
+        .ok_or_else(|| Fault::new(Code::Missing, "package carries no source provenance section"))?;
+    let source = provenance.source_by_key(&source_name).ok_or_else(|| {
+        Fault::new(
+            Code::Missing,
+            format!("no source named {source_name} (sources: {})", provenance.names().collect::<Vec<_>>().join(",")),
+        )
+    })?;
+    let global_id = source.global_id(original_id).ok_or_else(|| {
+        Fault::new(
+            Code::Missing,
+            format!("source {} has no original glyph {original_id}", source.name),
+        )
+        .glyph(original_id)
+    })?;
+    report::origin_lookup(output, &source.name, original_id, global_id)?;
+    Ok(OK)
+}
+
+fn referrers_query(mut args: Arguments, output: &mut impl Write) -> Result<i32> {
+    let source_path = args.path("input package")?;
+    let source_name = args.text("source name")?;
+    let original_id = args.id()?;
+    let read_limits = args.decode_limits()?;
+    let defaults = ReferrerLimits::default();
+    let limits = ReferrerLimits {
+        records: args.number("ref-records", defaults.records)?,
+        edges: args.number("ref-edges", defaults.edges)?,
+        payload_bytes: args.number("ref-bytes", defaults.payload_bytes)?,
+    };
+    args.finish()?;
+
+    let mut package = Package::open_file(&source_path, read_limits)?;
+    let provenance = package
+        .provenance()?
+        .ok_or_else(|| Fault::new(Code::Missing, "package carries no source provenance section"))?;
+    let source = provenance.source_by_key(&source_name).ok_or_else(|| {
+        Fault::new(
+            Code::Missing,
+            format!("no source named {source_name} (sources: {})", provenance.names().collect::<Vec<_>>().join(",")),
+        )
+    })?;
+    let canonical_name = source.name.clone();
+    let target_global = source.global_id(original_id).ok_or_else(|| {
+        Fault::new(
+            Code::Missing,
+            format!("source {canonical_name} has no original glyph {original_id}"),
+        )
+        .glyph(original_id)
+    })?;
+    let referrers =
+        source_referrers(&mut package, &provenance, &canonical_name, original_id, limits)?;
+    report::referrers(output, &canonical_name, original_id, target_global, &referrers)?;
     Ok(OK)
 }
 
@@ -464,6 +676,10 @@ fn comparison_limits(args: &mut Arguments) -> Result<CompareLimits> {
 
 fn status(findings: bool) -> i32 {
     if findings { FINDINGS } else { OK }
+}
+
+fn input(detail: impl Into<String>) -> Fault {
+    Fault::new(Code::Input, detail)
 }
 
 fn print(output: &mut impl Write, args: std::fmt::Arguments<'_>) -> Result<()> {

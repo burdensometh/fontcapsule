@@ -1,6 +1,6 @@
 # FCP1 binary and recipe contracts
 
-All IDs are nonzero unsigned 32-bit integers. The package encodes glyph identity and geometry. It carries no text mapping, kerning, executable instructions or hints. Coordinates in the persistent model are signed design units with magnitude at most 1,000,000,000. Design units per em are in 16…16,384.
+All IDs are nonzero unsigned 32-bit integers. The package encodes glyph identity and geometry. It carries no kerning, executable instructions or hints. The optional source-provenance tail (below) is the only mapping metadata: it records source names and original IDs for namespace-preserving merges, not text-to-glyph mapping. Coordinates in the persistent model are signed design units with magnitude at most 1,000,000,000. Design units per em are in 16…16,384.
 
 ## Header and records
 
@@ -32,6 +32,37 @@ The directory starts at byte 32. Its rows are strictly increasing by ID.
 | 24 | 8 | Reserved, zero |
 
 The writer places payloads consecutively in ID order. The reader accepts gaps and payloads in a different physical order. Payloads must lie in the declared bytes after the directory. Overlapping in-range rows form an invalid connected group. Touching intervals are legal. Global header, directory checksum, declared length and identity-order errors stop opening. Row-specific faults stay attached to their owner.
+
+## Source provenance tail
+
+A namespace-preserving merge of independently numbered source packages assigns every source glyph a fresh dense global ID (from 1, in source input order and ascending original ID within a source), rebinds each compound target inside its own source namespace, and appends a provenance tail so the `(source name, original ID) -> global ID` map survives reopening. Ordinary FCP1 packages have no tail.
+
+The tail follows the last payload and consists of a provenance section followed by a fixed 20-byte footer. The header `Total file size` covers the whole file including the tail, and the header CRC at offset 28 is computed over the patched first 28 bytes; the directory and payload bytes (and the directory CRC) are unchanged.
+
+The provenance section is, in order:
+
+| Field | Bytes | Contents |
+| --- | --- | --- |
+| Magic | 4 | ASCII `FCPV` |
+| Version | 1 | `1` |
+| Flags | 1 | zero |
+| Source count | 4 | little-endian u32 |
+| Per source | — | name length (u16 LE), UTF-8 source name, units per em (u16 LE), record count (u32 LE) |
+| Per record | 9 | original ID (u32 LE), global ID (u32 LE), record kind (u8, same encoding as directory rows) |
+| Section CRC | 4 | IEEE CRC-32 of all preceding section bytes |
+
+Source names are unique, nonempty UTF-8 without control characters. Within a source the original IDs are strictly increasing; global IDs are unique across sources and nonzero.
+
+The footer is exactly 20 bytes:
+
+| Offset in footer | Bytes | Contents |
+| --- | --- | --- |
+| 0 | 4 | ASCII `FCPT` |
+| 4 | 8 | Absolute offset of the provenance section start |
+| 12 | 4 | Provenance section length including its CRC |
+| 16 | 4 | IEEE CRC-32 of the first 16 footer bytes |
+
+The section must end exactly where the footer begins and the footer must end at EOF. A missing `FCPT` magic means the package is an ordinary FCP1 artifact. A present footer with a bad CRC or inconsistent framing, or a provenance section with a bad CRC, is a framing/checksum error rather than an absent map. Readers query the map by `(source, original ID)` and map every global compound owner back to its source binding to answer source-glyph referrer queries.
 
 Each payload begins with `0xa0 | kind`. Empty has no following field. Variable unsigned integers use canonical ULEB128 with a maximum of five bytes for u32. Signed integers use ZigZag of i32 followed by ULEB128. A payload only accepts its defined fields through its exact end.
 

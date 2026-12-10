@@ -1,9 +1,11 @@
 use super::print;
 use fontcapsule::authoring::{
-    Assembly, Contour, Extraction, Glyph, Point, PublishReceipt, Segment, UnitConversion,
+    Assembly, Contour, Extraction, Glyph, MergeAssembly, Point, PublishReceipt, Segment,
+    SourceReferrer, UnitConversion,
 };
 use fontcapsule::decode::{Entry, Layout, RegionKind};
 use fontcapsule::preview::Sheet;
+use fontcapsule::provenance::Provenance;
 use fontcapsule::resolve::{DependencyGraph, Expansion, ImpactReport, Work};
 use fontcapsule::validate::{
     Audit, Bounds, CauseSummary, Certification, Change, Comparison, Disposition, SampleReport,
@@ -422,4 +424,105 @@ pub fn conversion(output: &mut impl Write, conversion: &UnitConversion) -> Resul
         conversion.copied_bytes,
         conversion.comparison_commands
     ))
+}
+
+pub fn merge(output: &mut impl Write, assembly: &MergeAssembly) -> Result<()> {
+    print(
+        output,
+        format_args!(
+            "merge\tunits={}\tsources={}\trecords={}\tbytes={}\tsource_bytes={}\n",
+            assembly.units_per_em,
+            assembly.sources.len(),
+            assembly.records,
+            assembly.bytes.len(),
+            assembly.source_bytes
+        ),
+    )?;
+    for source in &assembly.sources {
+        print(
+            output,
+            format_args!(
+                "source\t{}\t{}\trecords={}\tunits={}\n",
+                source.ordinal, source.name, source.records, source.units_per_em
+            ),
+        )?;
+    }
+    for ((source, original), global, kind) in assembly.provenance.records() {
+        print(
+            output,
+            format_args!("map\t{source}\t{original}\t{global}\t{}\n", kind.label()),
+        )?;
+    }
+    Ok(())
+}
+
+pub fn provenance(output: &mut impl Write, provenance: &Provenance) -> Result<()> {
+    print(
+        output,
+        format_args!(
+            "provenance\tversion=1\tsources={}\trecords={}\n",
+            provenance.source_count(),
+            provenance.len()
+        ),
+    )?;
+    for source in &provenance.sources {
+        print(
+            output,
+            format_args!(
+                "source\t{}\t{}\trecords={}\tunits={}\n",
+                source.ordinal, source.name, source.records.len(), source.units_per_em
+            ),
+        )?;
+        for record in &source.records {
+            print(
+                output,
+                format_args!(
+                    "map\t{}\t{}\t{}\t{}\n",
+                    source.name, record.original_id, record.global_id, record.kind.label()
+                ),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+pub fn origin_lookup(
+    output: &mut impl Write,
+    source: &str,
+    original_id: u32,
+    global_id: u32,
+) -> Result<()> {
+    print(
+        output,
+        format_args!("origin\t{source}\t{original_id}\t{global_id}\n"),
+    )
+}
+
+pub fn referrers(
+    output: &mut impl Write,
+    source: &str,
+    original_id: u32,
+    target_global: u32,
+    referrers: &[SourceReferrer],
+) -> Result<()> {
+    print(
+        output,
+        format_args!(
+            "referrers\t{source}\t{original_id}\ttarget={target_global}\tcount={}\n",
+            referrers.len()
+        ),
+    )?;
+    for referrer in referrers {
+        print(
+            output,
+            format_args!(
+                "referrer\t{}\t{}\t{}\tpart={}\n",
+                referrer.source,
+                referrer.original_id,
+                referrer.global_id,
+                referrer.position + 1
+            ),
+        )?;
+    }
+    Ok(())
 }

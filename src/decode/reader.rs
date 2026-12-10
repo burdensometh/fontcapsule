@@ -70,6 +70,8 @@ pub struct Package<R> {
     source: R,
     index: Index,
     limits: DecodeLimits,
+    /// Exact total source length measured at open; used to locate a provenance tail.
+    len: u64,
 }
 
 impl Package<File> {
@@ -113,7 +115,36 @@ impl<R: Read + Seek> Package<R> {
         let mut directory = buffer(length)?;
         read_buffer(&mut source, HEADER_LEN as u64, &mut directory)?;
         let index = Index::parse(header, &directory, limits)?;
-        Ok(Self { source, index, limits })
+        Ok(Self { source, index, limits, len: size })
+    }
+
+    /// Total source length in bytes measured at open.
+    pub fn len(&self) -> u64 {
+        self.len
+    }
+
+    /// Whether the package source is empty (never for a valid FCP1 header).
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Read the persistent source provenance appended by a namespace-preserving
+    /// merge. Returns `Ok(None)` for ordinary FCP1 packages without a provenance tail.
+    pub fn provenance(&mut self) -> Result<Option<crate::provenance::Provenance>> {
+        self.provenance_with_limits(&crate::provenance::ProvenanceLimits::default())
+    }
+
+    /// Read provenance with explicit decoding bounds.
+    pub fn provenance_with_limits(
+        &mut self,
+        limits: &crate::provenance::ProvenanceLimits,
+    ) -> Result<Option<crate::provenance::Provenance>> {
+        crate::provenance::read_tail(
+            &mut self.source,
+            self.len,
+            self.index.header.directory_end(),
+            limits,
+        )
     }
 
     pub fn index(&self) -> &Index {
