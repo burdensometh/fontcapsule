@@ -35,7 +35,8 @@ impl Arguments {
             };
             let value = match key {
                 "strict" | "details" | "causes" | "normalized" | "even-odd" | "reject-zero-area"
-                | "reject-stationary" => None,
+                | "reject-stationary" | "canonical" | "semantic" | "canonicalize"
+                | "normalize" => None,
                 _ => {
                     let value = tokens.next().filter(|value| {
                         !value.to_str().is_some_and(|text| text.starts_with("--"))

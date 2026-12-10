@@ -3,9 +3,9 @@ mod report;
 
 use args::Arguments;
 use fontcapsule::authoring::{
-    assemble, convert_units, encode_package, extract, publish_file, read_recipe, write_recipe,
-    AssemblyLimits, DuplicatePolicy, EncodeLimits, ExtractLimits, PackageSpec, RecipeLimits,
-    UnitLimits,
+    assemble, canonicalize_glyph, canonicalize_spec, convert_units, encode_package, extract,
+    publish_file, read_recipe, write_recipe, AssemblyLimits, DuplicatePolicy, EncodeLimits,
+    ExtractLimits, PackageSpec, RecipeLimits, UnitLimits,
 };
 use fontcapsule::decode::{DecodeLimits, LayoutLimits, Package, PayloadMeter};
 use fontcapsule::preview::{render_glyph, render_sheet, GlyphOptions, SheetOptions};
@@ -26,8 +26,9 @@ const FINDINGS: i32 = 3;
 
 const USAGE: &str = "\
 FontCapsule | synthetic outline archive
-  pack RECIPE OUTPUT [--strict]
-  recipe PACKAGE OUTPUT [--ids ID,... | --range FIRST:LAST]
+  pack RECIPE OUTPUT [--strict] [--canonical]
+  recipe PACKAGE OUTPUT [--ids ID,... | --range FIRST:LAST] [--canonical]
+  canonical PACKAGE OUTPUT
   index PACKAGE [--ids ID,... | --range FIRST:LAST]
   layout PACKAGE [--intervals N] [--owner-links N]
   record PACKAGE ID
@@ -41,7 +42,15 @@ FontCapsule | synthetic outline archive
   slice PACKAGE OUTPUT --ids ID,...
   assemble OUTPUT PACKAGE... [--reuse-identical]
   units PACKAGE TARGET_UNITS OUTPUT
-  compare LEFT RIGHT [--ids ID,...] [--normalized]
+  compare LEFT RIGHT [--ids ID,...] [--normalized] [--canonical|--semantic]
+
+`pack --canonical`, `recipe --canonical` and `canonical` publish reproducible
+canonical packages: closed line contours start at a deterministic pen point and
+collinear same-direction straight runs are merged. Direction stays significant;
+reversed traversal, same-line turn-backs and curve edits remain distinct.
+`compare --canonical` (alias `--semantic`) judges expanded compounds by the
+same canonical semantics; combine with `--normalized` for em-scaled coordinates.
+Default `pack` output and default `compare` stay byte-exact and order-sensitive.
 
 Read limits: --package-bytes N --record-bytes N --records N
 Expansion limits: --depth N --visits N --commands N --transforms N --payload-bytes N
@@ -64,6 +73,7 @@ pub fn run(args: impl Iterator<Item = OsString>, output: &mut impl Write) -> Res
         }
         "pack" => pack(args, output),
         "recipe" => recipe(args, output),
+        "canonical" | "canonicalize" | "normalize" => canonical_package(args, output),
         "index" => index(args, output),
         "layout" => layout(args, output),
         "record" => record(args, output),
@@ -77,7 +87,8 @@ pub fn run(args: impl Iterator<Item = OsString>, output: &mut impl Write) -> Res
         "slice" => slice(args, output),
         "assemble" => assemble_sources(args, output),
         "units" => convert_design_units(args, output),
-        "compare" => compare_two(args, output),
+        "compare" => compare_two(args, output, false),
+        "canonical-compare" | "semantic-compare" => compare_two(args, output, true),
         _ => Err(Fault::new(Code::Input, format!("unknown command {command}"))),
     }
 }
@@ -86,6 +97,7 @@ fn pack(mut args: Arguments, output: &mut impl Write) -> Result<i32> {
     let input = args.path("recipe path")?;
     let target = args.path("output package")?;
     let strict = args.flag("strict");
+    let canonical = canonical_flag(&mut args);
     let mut limits = EncodeLimits::default();
     limits.package_bytes = args.number("package-bytes", limits.package_bytes)?;
     limits.record_bytes = args.number("record-bytes", limits.record_bytes)?;
@@ -97,6 +109,7 @@ fn pack(mut args: Arguments, output: &mut impl Write) -> Result<i32> {
 
     let file = File::open(&input).map_err(|error| Fault::io("open recipe", error))?;
     let spec = read_recipe(file, recipe_limits)?;
+    let spec = if canonical { canonicalize_spec(spec) } else { spec };
     let bytes = encode_package(&spec, limits)?;
     if let Some(audit_limits) = strict_limits {
         let open_limits = DecodeLimits {
@@ -122,6 +135,7 @@ fn recipe(mut args: Arguments, output: &mut impl Write) -> Result<i32> {
     let target = args.path("output recipe")?;
     let read_limits = args.decode_limits()?;
     let selection = args.selection()?;
+    let canonical = canonical_flag(&mut args);
     let output_bytes = args.number("output-bytes", 16 * 1024 * 1024)?;
     let selected = args.number("root-limit", 65_536)?;
     let total_bytes = args.number("total-payload-bytes", 32 * 1024 * 1024)?;
@@ -135,9 +149,44 @@ fn recipe(mut args: Arguments, output: &mut impl Write) -> Result<i32> {
         entries.push((id, package.load(id, &mut meter)?));
     }
     let spec = PackageSpec::new(package.index().header.units_per_em, entries);
+    let spec = if canonical { canonicalize_spec(spec) } else { spec };
     let text = write_recipe(&spec, output_bytes)?;
     let receipt = publish_file(&target, text.as_bytes())?;
     report::published(output, "recipe", &receipt, spec.entries.len())?;
+    Ok(OK)
+}
+
+/// Consume the canonical/semantic boolean aliases shared by publish and compare.
+fn canonical_flag(args: &mut Arguments) -> bool {
+    args.flag("canonical")
+        || args.flag("semantic")
+        || args.flag("canonicalize")
+        || args.flag("normalize")
+}
+
+fn canonical_package(mut args: Arguments, output: &mut impl Write) -> Result<i32> {
+    let source = args.path("input package")?;
+    let target = args.path("output package")?;
+    let read_limits = args.decode_limits()?;
+    let total_bytes = args.number("total-payload-bytes", 32 * 1024 * 1024)?;
+    let mut encode = EncodeLimits::default();
+    encode.package_bytes = args.number("package-bytes", encode.package_bytes)?;
+    encode.record_bytes = args.number("record-bytes", encode.record_bytes)?;
+    encode.records = args.number("records", encode.records)?;
+    args.finish()?;
+
+    let mut package = Package::open_file(&source, read_limits)?;
+    let ids = package.index().ids().collect::<Vec<_>>();
+    let mut meter = PayloadMeter::new(total_bytes);
+    let mut entries = Vec::with_capacity(ids.len());
+    for id in ids {
+        let glyph = package.load(id, &mut meter)?;
+        entries.push((id, canonicalize_glyph(glyph)));
+    }
+    let spec = PackageSpec::new(package.index().header.units_per_em, entries);
+    let bytes = encode_package(&spec, encode)?;
+    let receipt = publish_file(&target, &bytes)?;
+    report::published(output, "canonical", &receipt, spec.entries.len())?;
     Ok(OK)
 }
 
@@ -347,16 +396,19 @@ fn slice(mut args: Arguments, output: &mut impl Write) -> Result<i32> {
     Ok(OK)
 }
 
-fn compare_two(mut args: Arguments, output: &mut impl Write) -> Result<i32> {
+fn compare_two(mut args: Arguments, output: &mut impl Write, force_canonical: bool) -> Result<i32> {
     let left = args.path("left input package")?;
     let right = args.path("right input package")?;
     let read_limits = args.decode_limits()?;
     let ids = args.ids()?;
     let limits = comparison_limits(&mut args)?;
-    let mode = if args.flag("normalized") {
-        GeometryMode::EmNormalized
-    } else {
-        GeometryMode::DesignCoordinates
+    let normalized = args.flag("normalized");
+    let canonical = force_canonical || canonical_flag(&mut args);
+    let mode = match (normalized, canonical) {
+        (false, false) => GeometryMode::DesignCoordinates,
+        (true, false) => GeometryMode::EmNormalized,
+        (false, true) => GeometryMode::Canonical,
+        (true, true) => GeometryMode::CanonicalEm,
     };
     args.finish()?;
 

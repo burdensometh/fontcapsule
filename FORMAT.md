@@ -48,3 +48,14 @@ Declare `units N` before any glyph. State one command per line in UTF-8. A hash 
 Path coordinates are y-up. SVG inverts the y axis in the transform. Viewports use the inclusive hull of command points, including control points, with padding. Empty glyphs get a nonzero viewport. Geometry measurements include that hull and a distinct endpoint box. Signed area is reported in integer multiples of 1/60 square design units. It follows the ordered closed paths and can be negative. Direction and overlap can make the signed total differ from the filled area.
 
 Expanded geometry equality uses contour and segment order. An equal control hull or equal area alone is insufficient. Approximate fill sampling treats points within the stated tolerance of the polygonized path as boundary. The result reports actual subdivisions and edge tests. The byte format can represent degenerate commands, which consumers may reject with explicit geometry policies.
+
+## Canonical contour semantics
+
+The default writer and default `compare` keep the exact ordered representation described above. An opt-in canonicalization (`pack --canonical`, `recipe --canonical`, the `canonical` command, and `compare --canonical` / `--semantic`) defines one reproducible oriented form per closed contour:
+
+1. The contour is viewed as a cyclic edge ring: the explicit segments followed by the implicit `Z` line from the last endpoint back to the move point.
+2. Zero-length line edges (including a zero `Z` produced when the last command already returns to the move point) are removed.
+3. Adjacent cyclic `L` edges that are collinear and point in the same direction are merged into one `L` spanning the run, including runs crossing the `M`/`Z` cut. Collinearity and direction use exact integer arithmetic. Opposite-direction collinear edges are never merged, so a turn-back along one line retains its turnaround vertex.
+4. The ring is rotated to the deterministic lexicographically smallest serialized cut among cuts whose closing edge is a straight line; the traversal orientation is never reversed. Curve commands (`Q`/`C`) keep all control and endpoint coordinates and their order; rotation only moves whole commands across segment boundaries where the omitted close is a line.
+
+Two packages whose contours differ only by pen-start rotation or by splitting same-direction straight runs therefore produce identical canonical payload bytes, and canonical comparison of their compound expansions reports equality. Canonical comparison still reports a pure traversal reversal as `contour_N_orientation`, and any surviving structural difference — line turn-backs, command-kind changes or real curve/control-point edits — as `contour_N_canonical`. Canonical normalization never reorders contours, glyph IDs or compound parts; those orders remain part of the identity.
