@@ -35,7 +35,7 @@ impl Arguments {
             };
             let value = match key {
                 "strict" | "details" | "causes" | "normalized" | "even-odd" | "reject-zero-area"
-                | "reject-stationary" => None,
+                | "reject-stationary" | "fcp2" => None,
                 _ => {
                     let value = tokens.next().filter(|value| {
                         !value.to_str().is_some_and(|text| text.starts_with("--"))
@@ -68,6 +68,13 @@ impl Arguments {
     pub fn id(&mut self) -> Result<u32> {
         let token = self.positional("glyph ID")?;
         parse_id(token.to_str().ok_or_else(|| input("invalid glyph ID"))?)
+    }
+
+    pub fn contour_index(&mut self) -> Result<usize> {
+        let token = self.positional("contour number")?;
+        let text = token.to_str().ok_or_else(|| input("invalid contour number"))?;
+        let number: usize = text.parse().map_err(|_| input("contour number must be a positive integer"))?;
+        number.checked_sub(1).ok_or_else(|| input("contour numbers start at 1"))
     }
 
     pub fn target_units(&mut self) -> Result<u16> {

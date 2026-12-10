@@ -1,15 +1,26 @@
 use super::DecodeLimits;
-use crate::authoring::{Component, Contour, Glyph, Point, Segment};
-use crate::wire::{Code, Cursor, Fault, RecordKind, Result};
+use crate::authoring::{framing, Component, Contour, Glyph, Point, Segment};
+use crate::wire::{Code, Cursor, Fault, RecordKind, Result, Revision};
 
-pub(super) fn parse(bytes: &[u8], base: u64, kind: RecordKind, limits: DecodeLimits) -> Result<Glyph> {
+pub(super) fn parse(
+    bytes: &[u8],
+    base: u64,
+    kind: RecordKind,
+    revision: Revision,
+    limits: DecodeLimits,
+) -> Result<Glyph> {
     let mut reader = Cursor::new(bytes, base);
     if reader.byte()? != (0xa0 | kind as u8) {
         return Err(Fault::new(Code::Kind, "record marker disagrees with directory kind").at(base));
     }
     let glyph = match kind {
         RecordKind::Empty => Glyph::Empty,
-        RecordKind::Outline => outline(&mut reader, limits)?,
+        RecordKind::Outline => {
+            if revision == Revision::V2 {
+                return framing::parse_outline_v2(bytes, base, limits);
+            }
+            outline(&mut reader, limits)?
+        }
         RecordKind::Compound => compound(&mut reader, limits)?,
     };
     reader.finish()?;

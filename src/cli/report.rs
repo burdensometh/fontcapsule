@@ -113,6 +113,10 @@ pub fn glyph(output: &mut impl Write, id: u32, glyph: &Glyph) -> Result<()> {
     }
 }
 
+pub fn single_contour(output: &mut impl Write, contour: &Contour) -> Result<()> {
+    strokes(output, std::slice::from_ref(contour))
+}
+
 pub fn expansion(output: &mut impl Write, expansion: &Expansion) -> Result<()> {
     let dependencies = expansion.dependencies.iter().copied().collect::<Vec<_>>();
     print(

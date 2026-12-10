@@ -1,6 +1,11 @@
 use super::{payload, Entry, Index};
-use crate::authoring::Glyph;
-use crate::wire::{crc32, Code, Fault, Header, Result, HEADER_LEN};
+use crate::authoring::framing::{
+    parse_contour_block, ContourLocation, FrameHeader, OutlineFrame,
+};
+use crate::authoring::{Contour, Glyph};
+use crate::wire::{
+    crc32, Code, Fault, Header, RecordKind, Result, Revision, HEADER_LEN,
+};
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
@@ -127,13 +132,166 @@ impl<R: Read + Seek> Package<R> {
     pub fn load(&mut self, id: u32, meter: &mut PayloadMeter) -> Result<Glyph> {
         let entry = self.entry(id)?.clone();
         let bytes = self.read_payload(&entry, meter)?;
-        payload::parse(&bytes, entry.row.offset, entry.kind()?, self.limits)
-            .map_err(|fault| fault.glyph(id))
+        payload::parse(
+            &bytes,
+            entry.row.offset,
+            entry.kind()?,
+            self.index.header.revision,
+            self.limits,
+        )
+        .map_err(|fault| fault.glyph(id))
     }
 
     pub fn payload(&mut self, id: u32, meter: &mut PayloadMeter) -> Result<Vec<u8>> {
         let entry = self.entry(id)?.clone();
         self.read_payload(&entry, meter)
+    }
+
+    /// Number of closed contours carried by an outline record. FCP2 answers from
+    /// the frame header without touching contour blocks; FCP1 decodes the record.
+    pub fn contour_count(&mut self, id: u32, meter: &mut PayloadMeter) -> Result<usize> {
+        let entry = self.entry(id)?.clone();
+        if entry.kind()? != RecordKind::Outline {
+            return Err(Fault::new(Code::Kind, "record is not an outline").glyph(id));
+        }
+        if self.index.header.revision == Revision::V2 {
+            let frame = self.read_frame(&entry, meter)?;
+            Ok(frame.contour_count)
+        } else {
+            match self.load(id, meter)? {
+                Glyph::Outline(contours) => Ok(contours.len()),
+                _ => unreachable!("directory kind promised an outline"),
+            }
+        }
+    }
+
+    /// Read and verify exactly one closed contour of an FCP2 outline record.
+    ///
+    /// The offset directory, the requested contour block and that block's CRC are
+    /// the only payload bytes charged to the meter; every other contour block is
+    /// neither seeked through nor copied. A damaged sibling contour therefore
+    /// cannot make this read fail. FCP1 packages have no per-contour framing, so
+    /// the whole record is read and the requested contour is decoded from it.
+    pub fn load_contour(
+        &mut self,
+        id: u32,
+        contour: usize,
+        meter: &mut PayloadMeter,
+    ) -> Result<Contour> {
+        let entry = self.entry(id)?.clone();
+        if entry.kind()? != RecordKind::Outline {
+            return Err(Fault::new(Code::Kind, "record is not an outline").glyph(id));
+        }
+        if self.index.header.revision != Revision::V2 {
+            return match self.load(id, meter)? {
+                Glyph::Outline(contours) => {
+                    let available = contours.len();
+                    contours
+                        .into_iter()
+                        .nth(contour)
+                        .ok_or_else(|| contour_out_of_range(id, contour, available))
+                }
+                _ => unreachable!("directory kind promised an outline"),
+            };
+        }
+        let frame = self.read_frame(&entry, meter)?;
+        if contour >= frame.contour_count {
+            return Err(contour_out_of_range(id, contour, frame.contour_count));
+        }
+        let location = frame.locations[contour];
+        let block = self.read_contour_block(&entry, location, meter)?;
+        parse_contour_block(
+            &block,
+            entry.row.offset + u64::from(location.offset),
+            self.limits,
+        )
+        .map_err(|fault| fault.glyph(id))
+    }
+
+    /// Read the frame header plus the offset directory. The CRC table placement
+    /// is derived from the row length and contour count, so no contour block and
+    /// no CRC byte is needed here.
+    fn read_frame(&mut self, entry: &Entry, meter: &mut PayloadMeter) -> Result<OutlineFrame> {
+        let span = entry.span().ok_or_else(|| {
+            Fault::new(Code::Range, "record has no readable span").glyph(entry.id())
+        })?;
+        let prefix_len = (span.length() as usize).min(FrameHeader::max_prefix_len());
+        let prefix = self.read_range(entry, 0, prefix_len, meter)?;
+        let header = FrameHeader::parse(&prefix, entry.row.offset)?;
+        let directory_len = header.directory_len as usize;
+        let directory_end = header.header_end as usize + directory_len;
+        let table_bytes = header.contour_count as usize * 4;
+        if directory_end
+            .checked_add(table_bytes)
+            .map(|needed| needed > span.length() as usize)
+            .unwrap_or(true)
+        {
+            return Err(Fault::new(
+                Code::Truncated,
+                "frame directory and CRC table do not fit inside the record",
+            )
+            .at(span.start)
+            .glyph(entry.id()));
+        }
+        let directory = self.read_range(entry, header.header_end as usize, directory_len, meter)?;
+        OutlineFrame::from_directory(
+            &directory,
+            entry.row.offset + u64::from(header.header_end),
+            header,
+            span.length() as usize,
+        )
+        .map_err(|fault| fault.glyph(entry.id()))
+    }
+
+    fn read_contour_block(
+        &mut self,
+        entry: &Entry,
+        location: ContourLocation,
+        meter: &mut PayloadMeter,
+    ) -> Result<Vec<u8>> {
+        let block = self.read_range(entry, location.offset as usize, location.length as usize, meter)?;
+        let crc_bytes = self.read_range(entry, location.crc_offset as usize, 4, meter)?;
+        let stored = u32::from_le_bytes(crc_bytes.try_into().expect("four CRC bytes"));
+        if crc32(&block) != stored {
+            return Err(Fault::new(Code::Checksum, "contour block CRC mismatch")
+                .at(entry.row.offset + u64::from(location.offset))
+                .glyph(entry.id()));
+        }
+        Ok(block)
+    }
+
+    /// Charge and fetch `length` payload bytes starting at a payload-relative
+    /// offset. Every physical read is bounded and reported through the meter.
+    fn read_range(
+        &mut self,
+        entry: &Entry,
+        relative: usize,
+        length: usize,
+        meter: &mut PayloadMeter,
+    ) -> Result<Vec<u8>> {
+        if let Some(fault) = entry.fault() {
+            return Err(fault.clone());
+        }
+        let span = entry.span().ok_or_else(|| {
+            Fault::new(Code::Range, "record has no readable span").glyph(entry.id())
+        })?;
+        let absolute = span.start
+            .checked_add(relative as u64)
+            .ok_or_else(|| Fault::new(Code::Range, "range offset exceeds addressable bytes")
+                .glyph(entry.id()))?;
+        absolute
+            .checked_add(length as u64)
+            .filter(|end| *end <= span.end)
+            .ok_or_else(|| Fault::new(Code::Range, "range extends past the record span")
+                .at(span.end).glyph(entry.id()))?;
+        meter.charge(length as u64).map_err(|fault| {
+            fault.at(absolute).glyph(entry.id())
+        })?;
+        let mut bytes = buffer(length).map_err(|fault| fault.at(absolute).glyph(entry.id()))?;
+        read_seek(&mut self.source, absolute).map_err(|fault| fault.glyph(entry.id()))?;
+        read_buffer(&mut self.source, absolute, &mut bytes)
+            .map_err(|fault| fault.glyph(entry.id()))?;
+        Ok(bytes)
     }
 
     fn read_payload(&mut self, entry: &Entry, meter: &mut PayloadMeter) -> Result<Vec<u8>> {
@@ -157,6 +315,14 @@ impl<R: Read + Seek> Package<R> {
     pub fn into_inner(self) -> R {
         self.source
     }
+}
+
+fn contour_out_of_range(id: u32, requested: usize, available: usize) -> Fault {
+    Fault::new(
+        Code::Range,
+        format!("contour {requested} does not exist; record has {available} contour(s)"),
+    )
+    .glyph(id)
 }
 
 fn buffer(length: usize) -> Result<Vec<u8>> {

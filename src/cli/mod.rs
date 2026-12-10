@@ -3,18 +3,18 @@ mod report;
 
 use args::Arguments;
 use fontcapsule::authoring::{
-    assemble, convert_units, encode_package, extract, publish_file, read_recipe, write_recipe,
-    AssemblyLimits, DuplicatePolicy, EncodeLimits, ExtractLimits, PackageSpec, RecipeLimits,
-    UnitLimits,
+    assemble, convert_units, encode_package_revision, extract, publish_file, read_recipe,
+    write_recipe, AssemblyLimits, DuplicatePolicy, EncodeLimits, ExtractLimits, PackageSpec,
+    RecipeLimits, UnitLimits,
 };
 use fontcapsule::decode::{DecodeLimits, LayoutLimits, Package, PayloadMeter};
 use fontcapsule::preview::{render_glyph, render_sheet, GlyphOptions, SheetOptions};
-use fontcapsule::resolve::{dependencies, expand, impact, DependencyLimits, ImpactLimits};
+use fontcapsule::resolve::{dependencies, expand, impact, ImpactLimits};
 use fontcapsule::validate::{
     audit, compare, plan_selection, sample, CauseLimits, CompareLimits, GeometryMode, SampleLimits,
     SamplingOptions, Selection,
 };
-use fontcapsule::wire::{Code, Fault, Result};
+use fontcapsule::wire::{Code, Fault, Result, Revision};
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{Cursor, Write};
@@ -26,11 +26,13 @@ const FINDINGS: i32 = 3;
 
 const USAGE: &str = "\
 FontCapsule | synthetic outline archive
-  pack RECIPE OUTPUT [--strict]
+  pack RECIPE OUTPUT [--strict] [--fcp2]
   recipe PACKAGE OUTPUT [--ids ID,... | --range FIRST:LAST]
   index PACKAGE [--ids ID,... | --range FIRST:LAST]
   layout PACKAGE [--intervals N] [--owner-links N]
   record PACKAGE ID
+  contour PACKAGE ID CONTOUR
+  contours PACKAGE ID
   deps PACKAGE --ids ID,...
   impact PACKAGE ID
   expand PACKAGE ID
@@ -48,6 +50,7 @@ Expansion limits: --depth N --visits N --commands N --transforms N --payload-byt
 Batch limits: --total-commands N --total-visits N --total-payload-bytes N
 Geometry policy: --reject-zero-area --reject-stationary --extent N --max-contours N
 Output options by command: --output-bytes N --root-limit N
+FCP2 packages address individual contour blocks; FCP1 packages stay fully supported.
 Exit 0 on completion, 3 for reported differences or invalid glyphs, 2 for command or framing errors.
 ";
 
@@ -67,6 +70,8 @@ pub fn run(args: impl Iterator<Item = OsString>, output: &mut impl Write) -> Res
         "index" => index(args, output),
         "layout" => layout(args, output),
         "record" => record(args, output),
+        "contour" => contour_one(args, output),
+        "contours" => contour_list(args, output),
         "deps" => deps(args, output),
         "impact" => impact_report(args, output),
         "expand" => expand_one(args, output),
@@ -86,6 +91,7 @@ fn pack(mut args: Arguments, output: &mut impl Write) -> Result<i32> {
     let input = args.path("recipe path")?;
     let target = args.path("output package")?;
     let strict = args.flag("strict");
+    let revision = if args.flag("fcp2") { Revision::V2 } else { Revision::V1 };
     let mut limits = EncodeLimits::default();
     limits.package_bytes = args.number("package-bytes", limits.package_bytes)?;
     limits.record_bytes = args.number("record-bytes", limits.record_bytes)?;
@@ -97,7 +103,7 @@ fn pack(mut args: Arguments, output: &mut impl Write) -> Result<i32> {
 
     let file = File::open(&input).map_err(|error| Fault::io("open recipe", error))?;
     let spec = read_recipe(file, recipe_limits)?;
-    let bytes = encode_package(&spec, limits)?;
+    let bytes = encode_package_revision(&spec, limits, revision)?;
     if let Some(audit_limits) = strict_limits {
         let open_limits = DecodeLimits {
             package_bytes: limits.package_bytes as u64,
@@ -200,6 +206,46 @@ fn record(mut args: Arguments, output: &mut impl Write) -> Result<i32> {
     let receipt = meter.receipt();
     print(output, format_args!(
         "read\tbytes={}\treads={}\n", receipt.payload_bytes, receipt.payload_reads
+    ))?;
+    Ok(OK)
+}
+
+fn contour_one(mut args: Arguments, output: &mut impl Write) -> Result<i32> {
+    let source = args.path("input package")?;
+    let id = args.id()?;
+    let contour = args.contour_index()?;
+    let read_limits = args.decode_limits()?;
+    let mut meter = PayloadMeter::new(args.number("payload-bytes", read_limits.record_bytes as u64)?);
+    args.finish()?;
+
+    let mut package = Package::open_file(&source, read_limits)?;
+    let glyph_contours = package.contour_count(id, &mut meter)?;
+    let found = package.load_contour(id, contour, &mut meter)?;
+    print(output, format_args!(
+        "contour\tglyph={id}\tindex={}\tof={glyph_contours}\n",
+        contour + 1
+    ))?;
+    report::single_contour(output, &found)?;
+    let receipt = meter.receipt();
+    print(output, format_args!(
+        "read\tbytes={}\treads={}\n", receipt.payload_bytes, receipt.payload_reads
+    ))?;
+    Ok(OK)
+}
+
+fn contour_list(mut args: Arguments, output: &mut impl Write) -> Result<i32> {
+    let source = args.path("input package")?;
+    let id = args.id()?;
+    let read_limits = args.decode_limits()?;
+    let mut meter = PayloadMeter::new(args.number("payload-bytes", read_limits.record_bytes as u64)?);
+    args.finish()?;
+
+    let mut package = Package::open_file(&source, read_limits)?;
+    let count = package.contour_count(id, &mut meter)?;
+    let receipt = meter.receipt();
+    print(output, format_args!(
+        "contours\tglyph={id}\tcount={count}\tbytes={}\treads={}\n",
+        receipt.payload_bytes, receipt.payload_reads
     ))?;
     Ok(OK)
 }

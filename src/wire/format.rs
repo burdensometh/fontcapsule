@@ -1,8 +1,35 @@
 use super::{crc32, Code, Cursor, Fault, Result};
 
 pub const MAGIC: [u8; 4] = *b"FCP1";
+pub const MAGIC_V2: [u8; 4] = *b"FCP2";
 pub const HEADER_LEN: usize = 32;
 pub const DIRECTORY_ROW: usize = 32;
+
+/// Container revision. V1 is the original sequential format. V2 keeps the same
+/// envelope but gives outline payloads a framed, randomly addressable contour layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u8)]
+pub enum Revision {
+    V1 = 1,
+    V2 = 2,
+}
+
+impl Revision {
+    pub fn magic(self) -> [u8; 4] {
+        match self {
+            Self::V1 => MAGIC,
+            Self::V2 => MAGIC_V2,
+        }
+    }
+
+    pub fn from_magic(bytes: &[u8]) -> Result<Self> {
+        match bytes {
+            bytes if bytes == MAGIC => Ok(Self::V1),
+            bytes if bytes == MAGIC_V2 => Ok(Self::V2),
+            _ => Err(Fault::new(Code::Magic, "expected the synthetic FCP1 or FCP2 format").at(0)),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Span {
@@ -53,6 +80,7 @@ impl RecordKind {
 /// Header CRC covers bytes 0..28. The directory immediately follows the header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Header {
+    pub revision: Revision,
     pub units_per_em: u16,
     pub records: u32,
     pub total_bytes: u64,
@@ -62,9 +90,7 @@ pub struct Header {
 impl Header {
     pub fn parse(bytes: &[u8]) -> Result<Self> {
         let mut cursor = Cursor::new(bytes, 0);
-        if cursor.take(4)? != MAGIC.as_slice() {
-            return Err(Fault::new(Code::Magic, "expected the synthetic FCP1 format").at(0));
-        }
+        let revision = Revision::from_magic(cursor.take(4)?)?;
         if cursor.u16()? != HEADER_LEN as u16 {
             return Err(Fault::new(Code::Version, "unsupported header length").at(4));
         }
@@ -85,6 +111,7 @@ impl Header {
             return Err(Fault::new(Code::Header, "design units must be in 16..=16384").at(6));
         }
         Ok(Self {
+            revision,
             units_per_em,
             records,
             total_bytes,
@@ -99,7 +126,7 @@ impl Header {
 
 pub fn build_header(header: Header) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(HEADER_LEN);
-    bytes.extend(MAGIC);
+    bytes.extend(header.revision.magic());
     bytes.extend((HEADER_LEN as u16).to_le_bytes());
     bytes.extend(header.units_per_em.to_le_bytes());
     bytes.extend(header.records.to_le_bytes());

@@ -1,7 +1,8 @@
-use super::{Contour, Glyph, GlyphId, PackageSpec, Point, Segment};
+use super::framing;
+use super::{Contour, Glyph, PackageSpec, Point, Segment};
 use crate::wire::{
     build_header, crc32, encode_signed, encode_unsigned, Code, DirectoryRow, Fault, Header,
-    RecordKind, Result, DIRECTORY_ROW, HEADER_LEN,
+    RecordKind, Result, Revision, DIRECTORY_ROW, HEADER_LEN,
 };
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
@@ -30,6 +31,16 @@ impl Default for EncodeLimits {
 }
 
 pub fn encode_package(spec: &PackageSpec, limits: EncodeLimits) -> Result<Vec<u8>> {
+    encode_package_revision(spec, limits, Revision::V1)
+}
+
+/// Encode a package using the stated container revision. V2 only changes outline
+/// payloads; empty and compound payloads keep their FCP1 byte sequences.
+pub fn encode_package_revision(
+    spec: &PackageSpec,
+    limits: EncodeLimits,
+    revision: Revision,
+) -> Result<Vec<u8>> {
     if !(16..=16_384).contains(&spec.units_per_em) {
         return Err(Fault::new(Code::Input, "design units must be in 16..=16384"));
     }
@@ -57,13 +68,15 @@ pub fn encode_package(spec: &PackageSpec, limits: EncodeLimits) -> Result<Vec<u8
         prior = id;
         let mut local_limits = limits;
         local_limits.record_bytes = limits.record_bytes.min(limits.package_bytes - offset);
-        let encoded = encode_record(glyph, local_limits).map_err(|fault| fault.glyph(id))?;
+        let encoded = encode_record_revision(glyph, local_limits, revision)
+            .map_err(|fault| fault.glyph(id))?;
         DirectoryRow::new(id, glyph.kind(), offset as u64, &encoded)?.encode(&mut directory);
         offset += encoded.len();
         payloads.extend(encoded);
     }
 
     let mut bytes = build_header(Header {
+        revision,
         units_per_em: spec.units_per_em,
         records,
         total_bytes: offset as u64,
@@ -76,6 +89,14 @@ pub fn encode_package(spec: &PackageSpec, limits: EncodeLimits) -> Result<Vec<u8
 }
 
 pub fn encode_record(glyph: &Glyph, limits: EncodeLimits) -> Result<Vec<u8>> {
+    encode_record_revision(glyph, limits, Revision::V1)
+}
+
+fn encode_record_revision(
+    glyph: &Glyph,
+    limits: EncodeLimits,
+    revision: Revision,
+) -> Result<Vec<u8>> {
     if limits.record_bytes == 0 {
         return Err(Fault::new(Code::Budget, "record byte limit exceeded"));
     }
@@ -88,6 +109,9 @@ pub fn encode_record(glyph: &Glyph, limits: EncodeLimits) -> Result<Vec<u8>> {
         Glyph::Outline(contours) => {
             if contours.is_empty() {
                 glyph.validate_local()?;
+            }
+            if revision == Revision::V2 {
+                return framing::encode_outline_v2(contours, limits);
             }
             encoder.byte(marker(RecordKind::Outline))?;
             encoder.count(contours.len())?;
