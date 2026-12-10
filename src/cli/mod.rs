@@ -9,7 +9,9 @@ use fontcapsule::authoring::{
 };
 use fontcapsule::decode::{DecodeLimits, LayoutLimits, Package, PayloadMeter};
 use fontcapsule::preview::{render_glyph, render_sheet, GlyphOptions, SheetOptions};
-use fontcapsule::resolve::{dependencies, expand, impact, DependencyLimits, ImpactLimits};
+use fontcapsule::resolve::{
+    check_units, dependencies, evaluate_paired, expand, impact, ImpactLimits,
+};
 use fontcapsule::validate::{
     audit, compare, plan_selection, sample, CauseLimits, CompareLimits, GeometryMode, SampleLimits,
     SamplingOptions, Selection,
@@ -33,7 +35,7 @@ FontCapsule | synthetic outline archive
   record PACKAGE ID
   deps PACKAGE --ids ID,...
   impact PACKAGE ID
-  expand PACKAGE ID
+  expand PACKAGE ID [--backup PACKAGE]
   audit PACKAGE [--ids ID,... | --range FIRST:LAST] [--details] [--causes]
   preview PACKAGE ID OUTPUT [--padding N] [--even-odd]
   sheet PACKAGE OUTPUT [--ids ID,... | --range FIRST:LAST] [--columns N] [--even-odd]
@@ -239,13 +241,25 @@ fn impact_report(mut args: Arguments, output: &mut impl Write) -> Result<i32> {
 fn expand_one(mut args: Arguments, output: &mut impl Write) -> Result<i32> {
     let source = args.path("input package")?;
     let id = args.id()?;
+    let backup_path = args.optional_path("backup")?;
     let read_limits = args.decode_limits()?;
     let limits = args.resolve_limits()?;
     args.finish()?;
 
     let mut package = Package::open_file(&source, read_limits)?;
-    let outline = expand(&mut package, id, limits)?;
-    report::expansion(output, &outline)?;
+    match backup_path {
+        None => {
+            let outline = expand(&mut package, id, limits)?;
+            report::expansion(output, &outline)?;
+        }
+        Some(path) => {
+            let mut backup = Package::open_file(&path, read_limits)?;
+            check_units(&package, &backup)?;
+            let evaluation = evaluate_paired(&mut package, &mut backup, id, limits);
+            let outline = evaluation.outcome?;
+            report::paired_expansion(output, &outline)?;
+        }
+    }
     Ok(OK)
 }
 

@@ -39,6 +39,16 @@ An outline payload contains its positive contour count. A contour contains its p
 
 A compound payload contains its positive part count. Each part stores target ID, x/y scale and x/y translation, in that order. Scales are signed nonzero thousandths with magnitude at most 64,000. Each point undergoes each component transform from inner to outer. At each stage it is scaled, rounded to the nearest integer with half away from zero, and translated in the parent coordinate system. The result of each stage must be within the coordinate limit. Sibling parts contribute contours in part order. A reference to an empty glyph adds no contour and still consumes a visit. Storage of the same target ID does not make two part occurrences interchangeable.
 
+## Paired fallback expansion
+
+A resolver may be given a primary package and one fallback package that share the same units per em; a mismatch is rejected before any read. For every reference, the primary package is authoritative: an ID present in its directory is always served there, and a record fault (CRC, shape, range, overlap and so on) is reported on the primary record instead of consulting the fallback. The fallback is read only when the primary directory has no row for the ID, including when that ID is the requested root. If neither package advertises the ID, the fault is `missing` with the full route attached.
+
+Both packages draw from one request: a single payload-byte meter and one each of the depth, visit, command and transform-point budgets. Work performed in the fallback is indistinguishable in accounting from work performed in the primary, so exhausting the shared allowance ends the expansion with a budget fault regardless of which package was being read.
+
+Cycle detection keys on the physical node `(package, id)`, not on the numeric ID alone. A route that returns to a node already visited in either package is a cycle fault; this rejects loops that close across the two packages as well as loops inside one. The same numeric ID defined independently by both packages is two distinct nodes, and only the primary copy is ever reachable.
+
+Reports tag every route node and every expanded dependency with its source package: `p0` for primary and `p1` for fallback. Fault routes render each node as `ID@p0` or `ID@p1`; single-package faults keep their plain `ID` rendering. Geometry is unchanged by the fallback machinery itself—an expansion that never consults the fallback produces the same contours as a single-package expansion of the primary.
+
 ## Text recipe
 
 Declare `units N` before any glyph. State one command per line in UTF-8. A hash starts a comment. Whitespace separates words. `empty ID` has no body. `outline ID` contains one or more closed contours followed by `end`. Commands resemble the binary outline with absolute decimal coordinates. `compound ID` contains `part TARGET SCALE_X SCALE_Y TRANSLATION_X TRANSLATION_Y` lines followed by `end`. The canonical recipe exporter sorts IDs and uses LF.

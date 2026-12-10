@@ -5,7 +5,7 @@ use crate::wire::{Code, Fault, Result};
 use std::collections::BTreeSet;
 use std::io::{Read, Seek};
 
-const MAX_DEPTH: u32 = 128;
+pub(crate) const MAX_DEPTH: u32 = 128;
 
 #[derive(Debug, Clone, Copy)]
 pub struct ResolveLimits {
@@ -45,7 +45,7 @@ pub struct Work {
 }
 
 impl Work {
-    fn finish_reading(&mut self, receipt: ReadReceipt) {
+    pub(crate) fn finish_reading(&mut self, receipt: ReadReceipt) {
         self.payload_bytes = receipt.payload_bytes;
         self.payload_reads = receipt.payload_reads;
     }

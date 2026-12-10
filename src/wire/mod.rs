@@ -62,6 +62,9 @@ pub struct Fault {
     pub position: Option<u64>,
     pub glyph: Option<u32>,
     pub path: Vec<u32>,
+    /// Parallel to `path`: the package each route node was actually read from.
+    /// Empty for single-package faults so their rendered form stays unchanged.
+    pub path_origins: Vec<u8>,
     pub detail: String,
 }
 
@@ -72,6 +75,7 @@ impl Fault {
             position: None,
             glyph: None,
             path: Vec::new(),
+            path_origins: Vec::new(),
             detail: detail.into(),
         }
     }
@@ -88,6 +92,21 @@ impl Fault {
 
     pub fn route(mut self, path: &[u32]) -> Self {
         self.path = path.to_vec();
+        self.path_origins.clear();
+        self
+    }
+
+    /// Attach a per-node package label. A label count that does not match the
+    /// route length is rejected as a programming error rather than silently dropped.
+    pub fn route_sources(mut self, path: &[u32], origins: &[u8]) -> Self {
+        debug_assert_eq!(path.len(), origins.len());
+        if path.len() == origins.len() {
+            self.path = path.to_vec();
+            self.path_origins = origins.to_vec();
+        } else {
+            self.path = path.to_vec();
+            self.path_origins.clear();
+        }
         self
     }
 
@@ -112,6 +131,9 @@ impl fmt::Display for Fault {
                     write!(formatter, "/")?;
                 }
                 write!(formatter, "{id}")?;
+                if let Some(origin) = self.path_origins.get(index) {
+                    write!(formatter, "@p{origin}")?;
+                }
             }
         }
         write!(formatter, " {}", self.detail)

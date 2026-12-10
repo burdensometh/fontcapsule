@@ -5,7 +5,10 @@ use fontcapsule::authoring::{
 };
 use fontcapsule::decode::{DecodeLimits, LayoutLimits, Package, PayloadMeter};
 use fontcapsule::preview::{render_glyph, render_sheet, GlyphOptions, SheetOptions};
-use fontcapsule::resolve::{dependencies, evaluate, expand, impact, DependencyLimits, ImpactLimits, ResolveLimits};
+use fontcapsule::resolve::{
+    dependencies, evaluate, evaluate_paired, expand, expand_paired, impact, check_units,
+    DependencyLimits, ImpactLimits, NodeOrigin, ResolveLimits,
+};
 use fontcapsule::validate::{
     audit, compare, measure, sample, AuditLimits, CauseLimits, Change, CompareLimits, Disposition,
     FillSample, GeometryMode, GeometryPolicy, SamplingOptions, Selection,
@@ -185,4 +188,223 @@ fn unit_change_checks_transformed_geometry_after_copying_integer_coordinates() {
     let converted = convert_units(&mut source, 2000, UnitLimits::default()).unwrap();
     let mut target = open(converted.bytes);
     assert!(compare(&mut source, &mut target, None, GeometryMode::EmNormalized, CompareLimits::default()).unwrap().equal());
+}
+
+// --- Paired primary/fallback expansion -------------------------------------
+
+fn spec_with(entries: Vec<(u32, Glyph)>, units: u16) -> PackageSpec {
+    PackageSpec::new(units, entries)
+}
+
+fn rectangle(id: u32) -> (u32, Glyph) {
+    let leaf = Contour::new(
+        Point::new(0, 0),
+        vec![
+            Segment::Line(Point::new(10, 0)),
+            Segment::Line(Point::new(10, 12)),
+            Segment::Line(Point::new(0, 12)),
+        ],
+    )
+    .unwrap();
+    (id, Glyph::Outline(vec![leaf]))
+}
+
+#[test]
+fn fallback_supplies_ids_absent_from_primary_and_origins_are_tagged() {
+    // Primary holds compound 30 referencing 20 (present) and 11 (absent).
+    let primary = spec_with(
+        vec![
+            rectangle(5),
+            (
+                30,
+                Glyph::Compound(vec![
+                    Component::identity(20),
+                    Component { translation: Point::new(2, 3), ..Component::identity(11) },
+                ]),
+            ),
+            (20, Glyph::Compound(vec![Component::identity(11)])),
+        ],
+        1000,
+    );
+    let fallback = spec_with(vec![rectangle(11), (7, Glyph::Empty)], 1000);
+    let mut primary = open(bytes(&primary));
+    let mut fallback = open(bytes(&fallback));
+    check_units(&primary, &fallback).unwrap();
+
+    let evaluation = evaluate_paired(&mut primary, &mut fallback, 30, ResolveLimits::default());
+    let expansion = evaluation.outcome.unwrap();
+
+    // Node 11 came from the fallback; every other node came from the primary.
+    assert_eq!(expansion.origins[&30], NodeOrigin::Primary);
+    assert_eq!(expansion.origins[&20], NodeOrigin::Primary);
+    assert_eq!(expansion.origins[&11], NodeOrigin::Fallback);
+    assert!(!expansion.origins.contains_key(&7));
+    assert_eq!(expansion.dependencies(), [11u32, 20, 30].into_iter().collect());
+
+    // Two contour contributions, one per occurrence of glyph 11.
+    assert_eq!(expansion.contours.len(), 2);
+    // Second occurrence carries the (2,3) translation from the primary compound.
+    assert_eq!(expansion.contours[1].start, Point::new(2, 3));
+}
+
+#[test]
+fn paired_expansion_matches_primary_geometry_for_independent_glyphs() {
+    let primary = spec();
+    let fallback = spec_with(vec![rectangle(99)], 1000);
+    let mut primary_package = open(bytes(&primary));
+    let mut fallback_package = open(bytes(&fallback));
+
+    let alone = expand(&mut primary_package, 30, ResolveLimits::default()).unwrap();
+    let paired = expand_paired(&mut primary_package, &mut fallback_package, 30, ResolveLimits::default()).unwrap();
+
+    // Geometry and visited IDs are unchanged when the fallback is never consulted.
+    assert_eq!(paired.contours, alone.contours);
+    assert_eq!(paired.dependencies(), alone.dependencies);
+    assert!(paired.origins.values().all(|origin| *origin == NodeOrigin::Primary));
+}
+
+#[test]
+fn faulty_primary_record_is_reported_instead_of_falling_back() {
+    let mut damaged = bytes(&spec_with(
+        vec![
+            rectangle(11),
+            (30, Glyph::Compound(vec![Component::identity(11)])),
+        ],
+        1000,
+    ));
+    let suffix = open(damaged.clone()).entry(11).unwrap().row.offset as usize;
+    damaged[suffix + 1] ^= 1;
+    // The fallback offers a healthy record under the same ID 11.
+    let fallback = spec_with(vec![rectangle(11)], 1000);
+
+    let mut primary = open(damaged);
+    let mut backup = open(bytes(&fallback));
+    let fault = expand_paired(&mut primary, &mut backup, 30, ResolveLimits::default()).unwrap_err();
+
+    // The primary fault wins; the healthy fallback copy is never used.
+    assert_eq!(fault.code, Code::Checksum);
+    assert_eq!(fault.glyph, Some(11));
+    assert_eq!(fault.path, vec![30, 11]);
+    assert_eq!(fault.path_origins, vec![NodeOrigin::Primary.label(), NodeOrigin::Primary.label()]);
+}
+
+#[test]
+fn missing_from_both_packages_reports_the_full_origin_tagged_route() {
+    let primary = spec_with(
+        vec![(30, Glyph::Compound(vec![Component::identity(21)]))],
+        1000,
+    );
+    let fallback = spec_with(
+        vec![(21, Glyph::Compound(vec![Component::identity(40)]))],
+        1000,
+    );
+    let mut primary = open(bytes(&primary));
+    let mut backup = open(bytes(&fallback));
+
+    let fault = expand_paired(&mut primary, &mut backup, 30, ResolveLimits::default()).unwrap_err();
+    assert_eq!(fault.code, Code::Missing);
+    assert_eq!(fault.glyph, Some(40));
+    assert_eq!(fault.path, vec![30, 21, 40]);
+    assert_eq!(
+        fault.path_origins,
+        vec![NodeOrigin::Primary.label(), NodeOrigin::Fallback.label(), NodeOrigin::Fallback.label()]
+    );
+    let rendered = fault.to_string();
+    assert!(rendered.contains("path=30@p0/21@p1/40@p1"));
+}
+
+#[test]
+fn cycles_closing_across_the_two_packages_are_rejected() {
+    // Primary 30 -> fallback 21 -> primary 30.
+    let primary = spec_with(
+        vec![(30, Glyph::Compound(vec![Component::identity(21)]))],
+        1000,
+    );
+    let fallback = spec_with(
+        vec![(21, Glyph::Compound(vec![Component::identity(30)]))],
+        1000,
+    );
+    let mut primary = open(bytes(&primary));
+    let mut backup = open(bytes(&fallback));
+
+    let fault = expand_paired(&mut primary, &mut backup, 30, ResolveLimits::default()).unwrap_err();
+    assert_eq!(fault.code, Code::Cycle);
+    assert_eq!(fault.path, vec![30, 21, 30]);
+    assert_eq!(
+        fault.path_origins,
+        vec![NodeOrigin::Primary.label(), NodeOrigin::Fallback.label(), NodeOrigin::Primary.label()]
+    );
+}
+
+#[test]
+fn same_id_in_both_packages_is_a_distinct_physical_node_per_origin() {
+    // Both packages define 21; primary 21 references fallback-served 31, and the
+    // fallback's own 21 references itself. Only primary 21 is reachable here, and
+    // the fallback's internal cycle must not contaminate the primary traversal.
+    let primary = spec_with(
+        vec![
+            (30, Glyph::Compound(vec![Component::identity(21)])),
+            (21, Glyph::Compound(vec![Component::identity(31)])),
+        ],
+        1000,
+    );
+    let fallback = spec_with(
+        vec![
+            (21, Glyph::Compound(vec![Component::identity(21)])),
+            rectangle(31),
+        ],
+        1000,
+    );
+    let mut primary = open(bytes(&primary));
+    let mut backup = open(bytes(&fallback));
+
+    let expansion = expand_paired(&mut primary, &mut backup, 30, ResolveLimits::default()).unwrap();
+    assert_eq!(expansion.origins[&21], NodeOrigin::Primary);
+    assert_eq!(expansion.origins[&31], NodeOrigin::Fallback);
+}
+
+#[test]
+fn paired_request_shares_one_read_meter_and_one_expansion_budget() {
+    fn pair() -> (Package<Cursor<Vec<u8>>>, Package<Cursor<Vec<u8>>>) {
+        let primary = spec_with(
+            vec![(30, Glyph::Compound(vec![Component::identity(11)]))],
+            1000,
+        );
+        let fallback = spec_with(vec![rectangle(11)], 1000);
+        (open(bytes(&primary)), open(bytes(&fallback)))
+    }
+
+    // Baseline: the single meter bills reads from both packages together.
+    let (mut primary, mut backup) = pair();
+    let baseline = evaluate_paired(&mut primary, &mut backup, 30, ResolveLimits::default());
+    assert!(baseline.outcome.is_ok());
+    let total_bytes = baseline.work.payload_bytes;
+    assert!(total_bytes > 0);
+    assert_eq!(baseline.work.payload_reads, 2);
+
+    // One shared byte less than the combined need must fail, proving the fallback
+    // read is charged to the same request budget rather than a separate allowance.
+    let (mut primary, mut backup) = pair();
+    let tight = ResolveLimits {
+        payload_bytes: total_bytes - 1,
+        ..ResolveLimits::default()
+    };
+    let evaluation = evaluate_paired(&mut primary, &mut backup, 30, tight);
+    assert_eq!(evaluation.outcome.unwrap_err().code, Code::Budget);
+
+    // Visits are likewise shared: two nodes (30 primary, 11 fallback) need two visits.
+    let (mut primary, mut backup) = pair();
+    let one_visit = ResolveLimits { visits: 1, ..ResolveLimits::default() };
+    let evaluation = evaluate_paired(&mut primary, &mut backup, 30, one_visit);
+    assert_eq!(evaluation.outcome.unwrap_err().code, Code::Budget);
+    assert_eq!(evaluation.work.nodes, 1);
+}
+
+#[test]
+fn fallback_with_different_units_is_rejected_before_expansion() {
+    let primary = spec_with(vec![rectangle(5)], 1000);
+    let fallback = spec_with(vec![rectangle(11)], 2000);
+    let primary = open(bytes(&primary));
+    let fallback = open(bytes(&fallback));
+    assert_eq!(check_units(&primary, &fallback).unwrap_err().code, Code::Input);
 }

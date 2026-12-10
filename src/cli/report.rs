@@ -4,7 +4,9 @@ use fontcapsule::authoring::{
 };
 use fontcapsule::decode::{Entry, Layout, RegionKind};
 use fontcapsule::preview::Sheet;
-use fontcapsule::resolve::{DependencyGraph, Expansion, ImpactReport, Work};
+use fontcapsule::resolve::{
+    DependencyGraph, Expansion, ImpactReport, NodeOrigin, PairedExpansion, Work,
+};
 use fontcapsule::validate::{
     Audit, Bounds, CauseSummary, Certification, Change, Comparison, Disposition, SampleReport,
 };
@@ -124,6 +126,32 @@ pub fn expansion(output: &mut impl Write, expansion: &Expansion) -> Result<()> {
         ),
     )?;
     strokes(output, &expansion.contours)
+}
+
+/// Paired expansion report. The header line matches the single-package form, and
+/// each visited node is additionally tagged with the package that supplied it
+/// (`p0` primary, `p1` fallback).
+pub fn paired_expansion(output: &mut impl Write, expansion: &PairedExpansion) -> Result<()> {
+    let dependencies = expansion.origins.keys().copied().collect::<Vec<_>>();
+    print(
+        output,
+        format_args!(
+            "expansion\t{}\tunits={}\tcontours={}\tdependencies={}\n",
+            expansion.id, expansion.units_per_em, expansion.contours.len(),
+            List::new(&dependencies, ",")
+        ),
+    )?;
+    for (&id, origin) in &expansion.origins {
+        print(output, format_args!("origin\t{id}\t{}\n", origin_name(*origin)))?;
+    }
+    strokes(output, &expansion.contours)
+}
+
+fn origin_name(origin: NodeOrigin) -> &'static str {
+    match origin {
+        NodeOrigin::Primary => "p0",
+        NodeOrigin::Fallback => "p1",
+    }
 }
 
 fn strokes(output: &mut impl Write, contours: &[Contour]) -> Result<()> {

@@ -58,6 +58,10 @@ impl Arguments {
         Ok(PathBuf::from(self.positional(label)?))
     }
 
+    pub fn optional_path(&mut self, key: &str) -> Result<Option<PathBuf>> {
+        Ok(self.value(key)?.map(PathBuf::from))
+    }
+
     pub fn paths(&mut self, maximum: usize) -> Result<Vec<PathBuf>> {
         if self.positionals.len() > maximum {
             return Err(Fault::new(Code::Budget, "too many source paths"));

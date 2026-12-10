@@ -1,4 +1,4 @@
-use super::{Contour, Glyph, GlyphId, PackageSpec, Point, Segment};
+use super::{Contour, Glyph, PackageSpec, Point, Segment};
 use crate::wire::{
     build_header, crc32, encode_signed, encode_unsigned, Code, DirectoryRow, Fault, Header,
     RecordKind, Result, DIRECTORY_ROW, HEADER_LEN,
