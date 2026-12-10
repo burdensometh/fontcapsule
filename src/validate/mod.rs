@@ -9,7 +9,8 @@ mod selection;
 pub use audit::{audit, certify, Audit, AuditLimits, Certification, Disposition, Totals};
 pub use causes::{Cause, CauseExample, CauseGroup, CauseLimits, CauseSummary};
 pub use compare::{
-    compare, check_geometry, Change, CompareLimits, Comparison, GeometryMode, OutlineDifference,
+    compare, check_geometry, Attribution, Change, CompareLimits, Comparison, DifferenceCause,
+    GeometryChange, GeometryMode, OutlineDifference, SourceCommand,
 };
 pub use geometry::{measure, Bounds, ContourMetrics, GeometryMetrics, GeometryPolicy};
 pub use sample::{sample, FillSample, Reading, SampleLimits, SampleReport, SamplingOptions};

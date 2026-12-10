@@ -57,6 +57,31 @@ pub struct Expansion {
     pub units_per_em: u16,
     pub contours: Vec<Contour>,
     pub dependencies: BTreeSet<u32>,
+    /// Provenance of each entry in `contours`, in the same order.
+    pub placements: Vec<Placement>,
+}
+
+/// Provenance of one expanded contour: the source outline and the ordered
+/// component instances that placed it into root coordinates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Placement {
+    /// Glyph whose local outline contributed the contour.
+    pub source: u32,
+    /// 1-based contour index within the source glyph.
+    pub contour: usize,
+    /// Component instances applied, outermost first.
+    pub steps: Vec<ComponentStep>,
+    /// The contour as stored in the source glyph, before any transform.
+    pub original: Contour,
+}
+
+/// One component instance within a placement chain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ComponentStep {
+    /// 1-based position within the parent's component list, which
+    /// distinguishes repeated uses of one child glyph.
+    pub position: usize,
+    pub component: Component,
 }
 
 #[derive(Debug)]
@@ -86,7 +111,14 @@ pub fn evaluate<R: Read + Seek>(
         work: Work::default(),
         route: Vec::new(),
         transforms: Vec::new(),
-        result: Expansion { id, units_per_em, contours: Vec::new(), dependencies: BTreeSet::new() },
+        positions: Vec::new(),
+        result: Expansion {
+            id,
+            units_per_em,
+            contours: Vec::new(),
+            dependencies: BTreeSet::new(),
+            placements: Vec::new(),
+        },
     };
     let result = resolver.visit(id);
     resolver.work.finish_reading(resolver.meter.receipt());
@@ -103,6 +135,8 @@ struct Resolver<'a, R> {
     work: Work,
     route: Vec<u32>,
     transforms: Vec<Component>,
+    /// 1-based component positions, parallel to `transforms`.
+    positions: Vec<usize>,
     result: Expansion,
 }
 
@@ -143,10 +177,12 @@ impl<R: Read + Seek> Resolver<'_, R> {
     }
 
     fn compound(&mut self, parts: Vec<Component>) -> Result<()> {
-        for part in parts {
+        for (index, part) in parts.into_iter().enumerate() {
             self.transforms.push(part);
+            self.positions.push(index + 1);
             let placed = self.visit(part.target);
             self.transforms.pop();
+            self.positions.pop();
             placed?;
         }
         Ok(())
@@ -154,10 +190,19 @@ impl<R: Read + Seek> Resolver<'_, R> {
 
     fn place(&mut self, contours: Vec<Contour>) -> Result<()> {
         let id = self.route.last().copied().unwrap_or(self.result.id);
-        for contour in contours {
+        for (index, contour) in contours.into_iter().enumerate() {
             self.charge(&contour).map_err(|fault| fault.glyph(id).route(&self.route))?;
-            let transformed = transform_contour(contour, &self.transforms)
+            let transformed = transform_contour(contour.clone(), &self.transforms)
                 .map_err(|fault| fault.glyph(id).route(&self.route))?;
+            let steps = self.positions.iter().copied().zip(self.transforms.iter().copied())
+                .map(|(position, component)| ComponentStep { position, component })
+                .collect();
+            self.result.placements.push(Placement {
+                source: id,
+                contour: index + 1,
+                steps,
+                original: contour,
+            });
             self.result.contours.push(transformed);
         }
         Ok(())

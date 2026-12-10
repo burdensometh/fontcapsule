@@ -1,6 +1,6 @@
 use crate::authoring::{Point, Segment};
 use crate::decode::Package;
-use crate::resolve::{evaluate, Expansion, ResolveLimits};
+use crate::resolve::{evaluate, ComponentStep, Expansion, Placement, ResolveLimits};
 use crate::wire::{Code, Fault, Result};
 use std::collections::BTreeSet;
 use std::io::{Read, Seek};
@@ -34,14 +34,73 @@ impl std::fmt::Display for OutlineDifference {
     }
 }
 
+/// The first difference between two expansions, with the provenance of the
+/// differing contour on each side so the source outline can be found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GeometryChange {
+    /// Compact classification of the difference.
+    pub difference: OutlineDifference,
+    /// Provenance of the differing contour on each side. A side is absent
+    /// when the difference is not located at a contour present on that side
+    /// (a units mismatch, or a contour that exists only on the other side).
+    pub left: Option<Attribution>,
+    pub right: Option<Attribution>,
+    /// What to edit to remove the difference, when it is located.
+    pub cause: Option<DifferenceCause>,
+}
+
+impl std::fmt::Display for GeometryChange {
+    fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.difference.fmt(output)
+    }
+}
+
+/// Provenance of one side of a located difference.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Attribution {
+    /// Where the expanded contour came from: the source outline and the
+    /// component instances that placed it, in order.
+    pub placement: Placement,
+    /// The untransformed source command at the difference. Absent when the
+    /// side has no such command (a command count mismatch).
+    pub command: Option<SourceCommand>,
+}
+
+/// An untransformed command from a source outline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SourceCommand {
+    /// Contour start point.
+    Start(Point),
+    /// A drawing segment.
+    Segment(Segment),
+}
+
+/// What the first located difference comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DifferenceCause {
+    /// The untransformed source commands or counts differ.
+    Source,
+    /// The source commands match; the component transforms differ. The step
+    /// is the 1-based position in the placement chain, outermost first.
+    Transform { step: usize },
+    /// Source commands and transforms match; the difference appears only
+    /// through nested rounding while expanding in different units.
+    Rounding,
+}
+
 pub fn check_geometry(
     left: &Expansion,
     right: &Expansion,
     mode: GeometryMode,
-) -> Option<OutlineDifference> {
+) -> Option<GeometryChange> {
     let scale = match mode {
         GeometryMode::DesignCoordinates if left.units_per_em != right.units_per_em => {
-            return Some(OutlineDifference::Units);
+            return Some(GeometryChange {
+                difference: OutlineDifference::Units,
+                left: None,
+                right: None,
+                cause: None,
+            });
         }
         GeometryMode::DesignCoordinates => UnitScale { left: 1, right: 1 },
         GeometryMode::EmNormalized => UnitScale {
@@ -50,21 +109,138 @@ pub fn check_geometry(
         },
     };
     if left.contours.len() != right.contours.len() {
-        return Some(OutlineDifference::ContourCount);
+        return Some(contour_count_change(left, right));
     }
     for (index, (a, b)) in left.contours.iter().zip(&right.contours).enumerate() {
         let contour = index + 1;
         if !scale.point(a.start, b.start) {
-            return Some(OutlineDifference::Start { contour });
+            return Some(located_change(
+                &scale, left, right, index,
+                OutlineDifference::Start { contour },
+                Command::Start, Command::Start,
+            ));
         }
         if a.segments.len() != b.segments.len() {
-            return Some(OutlineDifference::CommandCount { contour });
+            let (before, after) = if a.segments.len() > b.segments.len() {
+                (Command::Segment(b.segments.len()), Command::Absent)
+            } else {
+                (Command::Absent, Command::Segment(a.segments.len()))
+            };
+            return Some(located_change(
+                &scale, left, right, index,
+                OutlineDifference::CommandCount { contour },
+                before, after,
+            ));
         }
         for (command, (a, b)) in a.segments.iter().zip(&b.segments).enumerate() {
             if !scale.segment(*a, *b) {
-                return Some(OutlineDifference::Command { contour, command: command + 1 });
+                return Some(located_change(
+                    &scale, left, right, index,
+                    OutlineDifference::Command { contour, command: command + 1 },
+                    Command::Segment(command), Command::Segment(command),
+                ));
             }
         }
+    }
+    None
+}
+
+/// Which untransformed command of a source contour a difference refers to.
+#[derive(Clone, Copy)]
+enum Command {
+    Start,
+    /// 0-based segment index.
+    Segment(usize),
+    /// The side has no such command.
+    Absent,
+}
+
+impl Command {
+    fn resolve(self, placement: &Placement) -> Option<SourceCommand> {
+        match self {
+            Self::Start => Some(SourceCommand::Start(placement.original.start)),
+            Self::Segment(index) => {
+                placement.original.segments.get(index).copied().map(SourceCommand::Segment)
+            }
+            Self::Absent => None,
+        }
+    }
+}
+
+fn attribute(expansion: &Expansion, contour: usize, command: Command) -> Option<Attribution> {
+    let placement = expansion.placements.get(contour)?.clone();
+    let command = command.resolve(&placement);
+    Some(Attribution { placement, command })
+}
+
+fn located_change(
+    scale: &UnitScale,
+    left: &Expansion,
+    right: &Expansion,
+    contour: usize,
+    difference: OutlineDifference,
+    left_command: Command,
+    right_command: Command,
+) -> GeometryChange {
+    let left = attribute(left, contour, left_command);
+    let right = attribute(right, contour, right_command);
+    let cause = Some(cause_of(scale, &left, &right));
+    GeometryChange { difference, left, right, cause }
+}
+
+fn contour_count_change(left: &Expansion, right: &Expansion) -> GeometryChange {
+    let index = left.contours.len().min(right.contours.len());
+    let (left, right) = if left.contours.len() > right.contours.len() {
+        (attribute(left, index, Command::Start), None)
+    } else {
+        (None, attribute(right, index, Command::Start))
+    };
+    GeometryChange {
+        difference: OutlineDifference::ContourCount,
+        left,
+        right,
+        cause: Some(DifferenceCause::Source),
+    }
+}
+
+fn cause_of(
+    scale: &UnitScale,
+    left: &Option<Attribution>,
+    right: &Option<Attribution>,
+) -> DifferenceCause {
+    let (Some(left), Some(right)) = (left, right) else {
+        return DifferenceCause::Source;
+    };
+    let (Some(a), Some(b)) = (left.command, right.command) else {
+        return DifferenceCause::Source;
+    };
+    if !scale.command(a, b) {
+        return DifferenceCause::Source;
+    }
+    match transform_difference(scale, &left.placement.steps, &right.placement.steps) {
+        Some(step) => DifferenceCause::Transform { step },
+        None => DifferenceCause::Rounding,
+    }
+}
+
+/// First placement step whose transform values differ, 1-based, outermost
+/// first. Chain lengths count: an extra instance is a difference.
+fn transform_difference(
+    scale: &UnitScale,
+    left: &[ComponentStep],
+    right: &[ComponentStep],
+) -> Option<usize> {
+    for (index, (a, b)) in left.iter().zip(right).enumerate() {
+        let (a, b) = (a.component, b.component);
+        if a.scale_x != b.scale_x
+            || a.scale_y != b.scale_y
+            || !scale.point(a.translation, b.translation)
+        {
+            return Some(index + 1);
+        }
+    }
+    if left.len() != right.len() {
+        return Some(left.len().min(right.len()) + 1);
     }
     None
 }
@@ -93,6 +269,14 @@ impl UnitScale {
             _ => false,
         }
     }
+
+    fn command(&self, a: SourceCommand, b: SourceCommand) -> bool {
+        match (a, b) {
+            (SourceCommand::Start(a), SourceCommand::Start(b)) => self.point(a, b),
+            (SourceCommand::Segment(a), SourceCommand::Segment(b)) => self.segment(a, b),
+            _ => false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -100,7 +284,7 @@ pub enum Change {
     Equal,
     Added,
     Removed,
-    Changed(OutlineDifference),
+    Changed(GeometryChange),
     Unavailable { left: Option<Fault>, right: Option<Fault> },
 }
 

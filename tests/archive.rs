@@ -7,8 +7,9 @@ use fontcapsule::decode::{DecodeLimits, LayoutLimits, Package, PayloadMeter};
 use fontcapsule::preview::{render_glyph, render_sheet, GlyphOptions, SheetOptions};
 use fontcapsule::resolve::{dependencies, evaluate, expand, impact, DependencyLimits, ImpactLimits, ResolveLimits};
 use fontcapsule::validate::{
-    audit, compare, measure, sample, AuditLimits, CauseLimits, Change, CompareLimits, Disposition,
-    FillSample, GeometryMode, GeometryPolicy, SamplingOptions, Selection,
+    audit, compare, measure, sample, AuditLimits, CauseLimits, Change, CompareLimits, DifferenceCause,
+    Disposition, FillSample, GeometryMode, GeometryPolicy, OutlineDifference, SamplingOptions,
+    Selection, SourceCommand,
 };
 use fontcapsule::wire::{Code, Span};
 use std::io::Cursor;
@@ -185,4 +186,146 @@ fn unit_change_checks_transformed_geometry_after_copying_integer_coordinates() {
     let converted = convert_units(&mut source, 2000, UnitLimits::default()).unwrap();
     let mut target = open(converted.bytes);
     assert!(compare(&mut source, &mut target, None, GeometryMode::EmNormalized, CompareLimits::default()).unwrap().equal());
+}
+
+fn changed(packages: (Package<Cursor<Vec<u8>>>, Package<Cursor<Vec<u8>>>), id: u32) -> fontcapsule::validate::GeometryChange {
+    let (mut left, mut right) = packages;
+    let comparison = compare(
+        &mut left, &mut right, Some(&[id]),
+        GeometryMode::DesignCoordinates, CompareLimits::default(),
+    ).unwrap();
+    let [(found, change)] = comparison.changes.as_slice() else {
+        panic!("expected exactly one compared glyph");
+    };
+    assert_eq!(*found, id);
+    let Change::Changed(change) = change else {
+        panic!("expected a located change, got {change:?}");
+    };
+    change.clone()
+}
+
+fn outline(x: i32) -> Glyph {
+    Glyph::Outline(vec![Contour::new(
+        Point::new(x, 0),
+        vec![Segment::Line(Point::new(x + 10, 0)), Segment::Line(Point::new(x + 10, 12))],
+    ).unwrap()])
+}
+
+#[test]
+fn compare_names_the_component_instance_when_a_transform_changes() {
+    // Glyph 2 places leaf 1 twice; only the second instance moves.
+    let root = |shift| Glyph::Compound(vec![
+        Component::identity(1),
+        Component { translation: Point::new(shift, 0), ..Component::identity(1) },
+    ]);
+    let left = PackageSpec::new(1000, vec![(1, outline(0)), (2, root(100))]);
+    let right = PackageSpec::new(1000, vec![(1, outline(0)), (2, root(105))]);
+    let change = changed((open(bytes(&left)), open(bytes(&right))), 2);
+    assert_eq!(change.difference, OutlineDifference::Start { contour: 2 });
+    assert_eq!(change.cause, Some(DifferenceCause::Transform { step: 1 }));
+    for (side, shift) in [(&change.left, 100), (&change.right, 105)] {
+        let side = side.as_ref().unwrap();
+        assert_eq!(side.placement.source, 1);
+        assert_eq!(side.placement.contour, 1);
+        // The second use of child 1 within parent 2 is the changed instance.
+        assert_eq!(side.placement.steps.len(), 1);
+        assert_eq!(side.placement.steps[0].position, 2);
+        assert_eq!(side.placement.steps[0].component.translation, Point::new(shift, 0));
+        assert_eq!(side.command, Some(SourceCommand::Start(Point::new(0, 0))));
+    }
+}
+
+#[test]
+fn compare_names_the_source_command_when_outlines_differ() {
+    let root = || Glyph::Compound(vec![Component::identity(1)]);
+    let left = PackageSpec::new(1000, vec![(1, outline(0)), (2, root())]);
+    let right = PackageSpec::new(1000, vec![(1, outline(1)), (2, root())]);
+    let change = changed((open(bytes(&left)), open(bytes(&right))), 2);
+    assert_eq!(change.difference, OutlineDifference::Start { contour: 1 });
+    assert_eq!(change.cause, Some(DifferenceCause::Source));
+    assert_eq!(change.left.unwrap().command, Some(SourceCommand::Start(Point::new(0, 0))));
+    assert_eq!(change.right.unwrap().command, Some(SourceCommand::Start(Point::new(1, 0))));
+
+    // A segment added to the source outline is a command count change, with
+    // the surplus command attributed to the side that has it.
+    let mut longer = outline(0);
+    let Glyph::Outline(contours) = &mut longer else { unreachable!() };
+    contours[0].segments.push(Segment::Line(Point::new(0, 12)));
+    let left = PackageSpec::new(1000, vec![(1, outline(0)), (2, root())]);
+    let right = PackageSpec::new(1000, vec![(1, longer), (2, root())]);
+    let change = changed((open(bytes(&left)), open(bytes(&right))), 2);
+    assert_eq!(change.difference, OutlineDifference::CommandCount { contour: 1 });
+    assert_eq!(change.cause, Some(DifferenceCause::Source));
+    assert_eq!(change.left.unwrap().command, None);
+    assert_eq!(
+        change.right.unwrap().command,
+        Some(SourceCommand::Segment(Segment::Line(Point::new(0, 12))))
+    );
+}
+
+#[test]
+fn compare_stays_equal_when_only_structure_differs() {
+    // Left draws directly; right reaches the same geometry through a
+    // compound whose transforms cancel out (x2 then x1/2 on even points).
+    let direct = Glyph::Outline(vec![Contour::new(
+        Point::new(2, 0),
+        vec![Segment::Line(Point::new(4, 0))],
+    ).unwrap()]);
+    let left = PackageSpec::new(1000, vec![(2, direct.clone())]);
+    let right = PackageSpec::new(1000, vec![
+        (2, Glyph::Compound(vec![Component { scale_x: 2000, scale_y: 2000, ..Component::identity(3) }])),
+        (3, Glyph::Compound(vec![Component { scale_x: 500, scale_y: 500, ..Component::identity(4) }])),
+        (4, direct),
+    ]);
+    let mut left = open(bytes(&left));
+    let mut right = open(bytes(&right));
+    let comparison = compare(
+        &mut left, &mut right, Some(&[2]),
+        GeometryMode::DesignCoordinates, CompareLimits::default(),
+    ).unwrap();
+    assert_eq!(comparison.changes, [(2, Change::Equal)]);
+}
+
+#[test]
+fn compare_keeps_fault_attribution_for_broken_references() {
+    let good = bytes(&spec());
+    let mut broken = good.clone();
+    let offset = open(good.clone()).entry(11).unwrap().row.offset as usize;
+    broken[offset + 1] ^= 1;
+    let mut left = open(good);
+    let mut right = open(broken);
+    let comparison = compare(
+        &mut left, &mut right, Some(&[30, 5]),
+        GeometryMode::DesignCoordinates, CompareLimits::default(),
+    ).unwrap();
+    assert_eq!(comparison.changes[0], (5, Change::Equal));
+    let (id, Change::Unavailable { left, right }) = &comparison.changes[1] else {
+        panic!("expected an unavailable change");
+    };
+    assert_eq!(*id, 30);
+    assert!(left.is_none());
+    let fault = right.as_ref().unwrap();
+    assert_eq!(fault.code, Code::Checksum);
+    assert_eq!(fault.path, [30, 20, 11]);
+}
+
+#[test]
+fn compare_reports_rounding_when_only_nested_rounding_differs() {
+    // Same source geometry and same transforms in em terms; the halving
+    // scale rounds differently at 1000 vs 2000 units per em.
+    let half = || Glyph::Compound(vec![Component { scale_x: 500, ..Component::identity(1) }]);
+    let left = PackageSpec::new(1000, vec![(1, outline(3)), (2, half())]);
+    let right = PackageSpec::new(2000, vec![(1, outline(6)), (2, half())]);
+    let (mut left, mut right) = (open(bytes(&left)), open(bytes(&right)));
+    let comparison = compare(
+        &mut left, &mut right, Some(&[2]),
+        GeometryMode::EmNormalized, CompareLimits::default(),
+    ).unwrap();
+    let [(2, Change::Changed(change))] = comparison.changes.as_slice() else {
+        panic!("expected a located change");
+    };
+    assert_eq!(change.difference, OutlineDifference::Start { contour: 1 });
+    assert_eq!(change.cause, Some(DifferenceCause::Rounding));
+    assert_eq!(change.left.as_ref().unwrap().command, Some(SourceCommand::Start(Point::new(3, 0))));
+    assert_eq!(change.right.as_ref().unwrap().command, Some(SourceCommand::Start(Point::new(6, 0))));
 }

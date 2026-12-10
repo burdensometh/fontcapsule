@@ -1,12 +1,14 @@
 use super::print;
 use fontcapsule::authoring::{
-    Assembly, Contour, Extraction, Glyph, Point, PublishReceipt, Segment, UnitConversion,
+    Assembly, Component, Contour, Extraction, Glyph, Point, PublishReceipt, Segment,
+    UnitConversion,
 };
 use fontcapsule::decode::{Entry, Layout, RegionKind};
 use fontcapsule::preview::Sheet;
 use fontcapsule::resolve::{DependencyGraph, Expansion, ImpactReport, Work};
 use fontcapsule::validate::{
-    Audit, Bounds, CauseSummary, Certification, Change, Comparison, Disposition, SampleReport,
+    Audit, Attribution, Bounds, CauseSummary, Certification, Change, Comparison, DifferenceCause,
+    Disposition, GeometryChange, SampleReport, SourceCommand,
 };
 use fontcapsule::wire::{Fault, Result};
 use std::fmt;
@@ -354,7 +356,12 @@ pub fn comparison(output: &mut impl Write, comparison: &Comparison) -> Result<()
             Change::Equal => print(output, format_args!("compare\t{id}\tequal\n"))?,
             Change::Added => print(output, format_args!("compare\t{id}\tadded\n"))?,
             Change::Removed => print(output, format_args!("compare\t{id}\tremoved\n"))?,
-            Change::Changed(diff) => print(output, format_args!("compare\t{id}\tchanged\t{diff}\n"))?,
+            Change::Changed(change) => {
+                print(output, format_args!("compare\t{id}\tchanged\t{}\n", change.difference))?;
+                side(output, *id, "left", &change.left)?;
+                side(output, *id, "right", &change.right)?;
+                cause(output, *id, change)?;
+            }
             Change::Unavailable { left, right } => {
                 print(output, format_args!("compare\t{id}\tunavailable"))?;
                 fault_side(output, "left", left)?;
@@ -370,6 +377,101 @@ pub fn comparison(output: &mut impl Write, comparison: &Comparison) -> Result<()
             comparison.commands, comparison.visits, comparison.bytes
         ),
     )
+}
+
+fn side(output: &mut impl Write, id: u32, label: &str, attribution: &Option<Attribution>) -> Result<()> {
+    let Some(attribution) = attribution else { return Ok(()) };
+    let placement = &attribution.placement;
+    print(
+        output,
+        format_args!(
+            "{label}\t{id}\tsource={}\tcontour={}\tvia=",
+            placement.source, placement.contour
+        ),
+    )?;
+    if placement.steps.is_empty() {
+        print(output, format_args!("-"))?;
+    } else {
+        let mut parent = id;
+        for (index, step) in placement.steps.iter().enumerate() {
+            if index != 0 {
+                print(output, format_args!("/"))?;
+            }
+            let component = step.component;
+            print(
+                output,
+                format_args!(
+                    "{parent}#{}:{},{},{},{}",
+                    step.position, component.scale_x, component.scale_y,
+                    component.translation.x, component.translation.y
+                ),
+            )?;
+            parent = component.target;
+        }
+    }
+    match attribution.command {
+        Some(SourceCommand::Start(point)) => {
+            print(output, format_args!("\tM\t{}\t{}\n", point.x, point.y))
+        }
+        Some(SourceCommand::Segment(segment)) => {
+            print(output, format_args!("\t"))?;
+            match segment {
+                Segment::Line(end) => print(output, format_args!("L\t{}\n", Coordinates(end)))?,
+                Segment::Quadratic { control, end } => print(
+                    output,
+                    format_args!("Q\t{}\t{}\n", Coordinates(control), Coordinates(end)),
+                )?,
+                Segment::Cubic { first, second, end } => print(
+                    output,
+                    format_args!(
+                        "C\t{}\t{}\t{}\n",
+                        Coordinates(first), Coordinates(second), Coordinates(end)
+                    ),
+                )?,
+            }
+            Ok(())
+        }
+        None => print(output, format_args!("\tabsent\n")),
+    }
+}
+
+fn cause(output: &mut impl Write, id: u32, change: &GeometryChange) -> Result<()> {
+    match change.cause {
+        Some(DifferenceCause::Source) => print(output, format_args!("cause\t{id}\tsource\n")),
+        Some(DifferenceCause::Rounding) => print(output, format_args!("cause\t{id}\trounding\n")),
+        Some(DifferenceCause::Transform { step }) => {
+            let left = step_component(change.left.as_ref(), step);
+            let right = step_component(change.right.as_ref(), step);
+            print(
+                output,
+                format_args!(
+                    "cause\t{id}\ttransform\tstep={step}\tleft={}\tright={}\n",
+                    ComponentFields(left), ComponentFields(right)
+                ),
+            )
+        }
+        None => Ok(()),
+    }
+}
+
+fn step_component(attribution: Option<&Attribution>, step: usize) -> Option<Component> {
+    attribution?.placement.steps.get(step - 1).map(|step| step.component)
+}
+
+struct ComponentFields(Option<Component>);
+
+impl fmt::Display for ComponentFields {
+    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Some(component) => write!(
+                output,
+                "{},{},{},{}",
+                component.scale_x, component.scale_y,
+                component.translation.x, component.translation.y
+            ),
+            None => output.write_str("absent"),
+        }
+    }
 }
 
 fn fault_side(output: &mut impl Write, side: &str, fault: &Option<Fault>) -> Result<()> {
