@@ -1,6 +1,7 @@
 use super::print;
 use fontcapsule::authoring::{
-    Assembly, Contour, Extraction, Glyph, Point, PublishReceipt, Segment, UnitConversion,
+    format_half_count, Assembly, Contour, Extraction, Glyph, Point, PublishReceipt, Segment,
+    UnitConversion,
 };
 use fontcapsule::decode::{Entry, Layout, RegionKind};
 use fontcapsule::preview::Sheet;
@@ -99,12 +100,17 @@ pub fn glyph(output: &mut impl Write, id: u32, glyph: &Glyph) -> Result<()> {
         Glyph::Outline(contours) => strokes(output, contours),
         Glyph::Compound(parts) => {
             for (index, part) in parts.iter().enumerate() {
+                let translation = part.translation_twice();
                 print(
                     output,
                     format_args!(
                         "part\t{}\t{}\t{}\t{}\t{}\t{}\n",
-                        index + 1, part.target, part.scale_x, part.scale_y,
-                        part.translation.x, part.translation.y
+                        index + 1,
+                        part.target,
+                        part.scale_x,
+                        part.scale_y,
+                        format_half_count(translation.x),
+                        format_half_count(translation.y)
                     ),
                 )?;
             }

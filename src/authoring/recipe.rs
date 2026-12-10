@@ -1,4 +1,6 @@
-use super::{Component, Contour, Glyph, PackageSpec, Point, Segment};
+use super::{
+    format_half_count, parse_half_count, Component, Contour, Glyph, PackageSpec, Point, Segment,
+};
 use crate::wire::{Code, Fault, Result};
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -148,12 +150,18 @@ impl RecipeReader {
         if self.components == self.limits.components {
             return Err(Fault::new(Code::Budget, "recipe component limit reached"));
         }
-        let part = Component {
-            target: args.number("target ID")?,
-            scale_x: args.number("x scale")?,
-            scale_y: args.number("y scale")?,
-            translation: args.point()?,
-        };
+        let target = args.number("target ID")?;
+        let scale_x = args.number("x scale")?;
+        let scale_y = args.number("y scale")?;
+        let translation_x = args.half("x translation")?;
+        let translation_y = args.half("y translation")?;
+        let part = Component::with_half_translation(
+            target,
+            scale_x,
+            scale_y,
+            translation_x,
+            translation_y,
+        );
         args.end()?;
         part.validate()?;
         self.components += 1;
@@ -205,6 +213,16 @@ impl Words<'_> {
 
     fn point(&mut self) -> Result<Point> {
         Point::checked(self.number("x")?, self.number("y")?)
+    }
+
+    /// Parse a component translation word at half-design-unit resolution and
+    /// return the signed count of half units.
+    fn half(&mut self, field: &str) -> Result<i32> {
+        let word = self.0.next().ok_or_else(|| Fault::new(Code::Input, format!("expected numeric {field}")))?;
+        parse_half_count(word).map_err(|mut fault| {
+            fault.detail = format!("{field}: {}", fault.detail);
+            fault
+        })
     }
 
     fn end(&mut self) -> Result<()> {
@@ -267,9 +285,14 @@ pub fn write_recipe(spec: &PackageSpec, max_bytes: usize) -> Result<String> {
             }
             Glyph::Compound(parts) => {
                 for part in parts {
+                    let translation = part.translation_twice();
                     output.line(format_args!(
-                        "part {} {} {} {} {}\n", part.target, part.scale_x, part.scale_y,
-                        part.translation.x, part.translation.y
+                        "part {} {} {} {} {}\n",
+                        part.target,
+                        part.scale_x,
+                        part.scale_y,
+                        format_half_count(translation.x),
+                        format_half_count(translation.y)
                     ))?;
                 }
             }

@@ -24,6 +24,10 @@ fontcapsule slice sample.fcp slice.fcp --ids 30
 fontcapsule compare sample.fcp slice.fcp --ids 30
 ```
 
+### Half-unit mirror offsets
+
+Compound `part` translations may carry a half design unit, which is preserved through packing, reopening, `recipe` export, expansion and preview. Recipe translation words accept integers and exact halves (`0.5`, `-0.5`, `1.5`); the binary marks such compound rows with flag bit `0x01` and stores the translation as a signed count of half units. The half is combined with the scaled coordinate before the stage rounding, so a leaf point at `x = 1` scaled by `500` (exact `0.5`) shifted by `+0.5` resolves to `x = 1`, while the `-500` mirror shifted by `-0.5` resolves to `-1`. Additional integer scale or mirror layers compose with the usual per-stage rounding. Packages written by the baseline (header and row flags zero, integer translations) decode and expand with identical geometry and repack byte-for-byte. `scripts/half_smoke.sh` exercises the full paired-mirror workflow; `tests/half_translation.rs` covers round-trips, flags, nested layers, preview and the frozen legacy fixture `testdata/legacy-integer.fcp`.
+
 - `pack` writes canonical bytes from the recipe format. By default it validates local records, which allows publishing complementary synthetic fragments. `--strict` resolves and certifies every glyph before publication.
 - `index` reads header and directory, `layout` accounts for overlaps or unused ranges, and `record` inspects a single decoded record. `deps` inspects reachable records and child-first ordering. `impact` gives shortest known reverse paths and reports unreadable records.
 - `audit` reports each selected outcome independently. The summaries distinguish usable geometry, legitimate empty geometry, faults, explicitly absent IDs and limits. An explicit missing child of an existing root is an invalid root. `--causes` groups terminal sources across the normal first-fault results.

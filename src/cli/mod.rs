@@ -9,7 +9,7 @@ use fontcapsule::authoring::{
 };
 use fontcapsule::decode::{DecodeLimits, LayoutLimits, Package, PayloadMeter};
 use fontcapsule::preview::{render_glyph, render_sheet, GlyphOptions, SheetOptions};
-use fontcapsule::resolve::{dependencies, expand, impact, DependencyLimits, ImpactLimits};
+use fontcapsule::resolve::{dependencies, expand, impact, ImpactLimits};
 use fontcapsule::validate::{
     audit, compare, plan_selection, sample, CauseLimits, CompareLimits, GeometryMode, SampleLimits,
     SamplingOptions, Selection,

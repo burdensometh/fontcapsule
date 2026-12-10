@@ -1,4 +1,6 @@
-use super::{encode_package, EncodeLimits, Glyph, PackageSpec, Point};
+use super::{
+    encode_package, Component, EncodeLimits, Glyph, PackageSpec, Point,
+};
 use crate::decode::{DecodeLimits, Package, PayloadMeter};
 use crate::validate::{compare, Change, CompareLimits, GeometryMode};
 use crate::wire::{Code, Fault, Result};
@@ -83,6 +85,21 @@ impl Factor {
         Ok(value / self.source)
     }
 
+    /// Scale a half-design-unit translation count. The factor is the same unit
+    /// ratio as for ordinary coordinates because the half-unit multiplier cancels.
+    fn half_count(&self, twice: i32) -> Result<i32> {
+        let value = i64::from(twice) * self.target;
+        if value % self.source != 0 {
+            return Err(Fault::new(
+                Code::Coordinate,
+                format!("half-unit translation {twice} is fractional in target units"),
+            ));
+        }
+        i32::try_from(value / self.source).map_err(|_| {
+            Fault::new(Code::Coordinate, "converted translation exceeds the integer range")
+        })
+    }
+
     fn point(&mut self, point: Point) -> Result<Point> {
         let x = self.coordinate(point.x)?;
         let y = self.coordinate(point.y)?;
@@ -104,7 +121,16 @@ impl Factor {
             }
             Glyph::Compound(parts) => {
                 for part in parts {
-                    part.translation = self.point(part.translation)?;
+                    let twice = part.translation_twice();
+                    let twice_x = self.half_count(twice.x)?;
+                    let twice_y = self.half_count(twice.y)?;
+                    *part = Component::with_half_translation(
+                        part.target,
+                        part.scale_x,
+                        part.scale_y,
+                        twice_x,
+                        twice_y,
+                    );
                 }
             }
         };

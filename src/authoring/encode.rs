@@ -1,7 +1,7 @@
-use super::{Contour, Glyph, GlyphId, PackageSpec, Point, Segment};
+use super::{Component, Contour, Glyph, PackageSpec, Point, Segment};
 use crate::wire::{
     build_header, crc32, encode_signed, encode_unsigned, Code, DirectoryRow, Fault, Header,
-    RecordKind, Result, DIRECTORY_ROW, HEADER_LEN,
+    RecordKind, Result, ROW_FLAG_HALF_TRANSLATION, DIRECTORY_ROW, HEADER_LEN,
 };
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
@@ -58,7 +58,9 @@ pub fn encode_package(spec: &PackageSpec, limits: EncodeLimits) -> Result<Vec<u8
         let mut local_limits = limits;
         local_limits.record_bytes = limits.record_bytes.min(limits.package_bytes - offset);
         let encoded = encode_record(glyph, local_limits).map_err(|fault| fault.glyph(id))?;
-        DirectoryRow::new(id, glyph.kind(), offset as u64, &encoded)?.encode(&mut directory);
+        let mut row = DirectoryRow::new(id, glyph.kind(), offset as u64, &encoded)?;
+        row.flags = record_row_flags(glyph);
+        row.encode(&mut directory);
         offset += encoded.len();
         payloads.extend(encoded);
     }
@@ -66,6 +68,7 @@ pub fn encode_package(spec: &PackageSpec, limits: EncodeLimits) -> Result<Vec<u8
     let mut bytes = build_header(Header {
         units_per_em: spec.units_per_em,
         records,
+        flags: 0,
         total_bytes: offset as u64,
         directory_crc: crc32(&directory),
     });
@@ -109,6 +112,9 @@ pub fn encode_record(glyph: &Glyph, limits: EncodeLimits) -> Result<Vec<u8>> {
             if components.len() > limits.parts_per_record {
                 return Err(Fault::new(Code::Budget, "record component limit exceeded"));
             }
+            // A record carrying any half-unit remainder encodes every translation
+            // pair as signed half-design-unit counts and advertises the row flag.
+            let half_translations = compound_uses_half(components);
             encoder.byte(marker(RecordKind::Compound))?;
             encoder.count(components.len())?;
             for component in components {
@@ -116,12 +122,33 @@ pub fn encode_record(glyph: &Glyph, limits: EncodeLimits) -> Result<Vec<u8>> {
                 encoder.unsigned(component.target)?;
                 encoder.signed(component.scale_x)?;
                 encoder.signed(component.scale_y)?;
-                encoder.signed(component.translation.x)?;
-                encoder.signed(component.translation.y)?;
+                if half_translations {
+                    let translation = component.translation_twice();
+                    encoder.signed(translation.x)?;
+                    encoder.signed(translation.y)?;
+                } else {
+                    encoder.signed(component.translation.x)?;
+                    encoder.signed(component.translation.y)?;
+                }
             }
         }
     }
     Ok(encoder.bytes)
+}
+
+/// Whether a compound record needs the half-translation wire encoding.
+fn compound_uses_half(components: &[Component]) -> bool {
+    components.iter().any(|component| component.translation_half != Point::ORIGIN)
+}
+
+/// Directory row flags matching the payload encoding produced for `glyph`.
+fn record_row_flags(glyph: &Glyph) -> u8 {
+    match glyph {
+        Glyph::Compound(components) if compound_uses_half(components) => {
+            ROW_FLAG_HALF_TRANSLATION
+        }
+        _ => 0,
+    }
 }
 
 fn marker(kind: RecordKind) -> u8 {

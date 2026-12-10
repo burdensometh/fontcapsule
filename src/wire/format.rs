@@ -4,6 +4,19 @@ pub const MAGIC: [u8; 4] = *b"FCP1";
 pub const HEADER_LEN: usize = 32;
 pub const DIRECTORY_ROW: usize = 32;
 
+/// Header flag bit 0: every compound translation field is a ZigZag signed count
+/// of half design units (`stored = 2 * translation_in_design_units`). Clear
+/// (the baseline FCP1 encoding) means translations are integer design units.
+pub const HEADER_FLAG_HALF_TRANSLATIONS: u16 = 0x0001;
+
+/// Directory row flag bit 0: this compound record's translation fields are signed
+/// counts of half design units. The flag is record-local and only valid on
+/// compound rows; all other rows must keep flags zero.
+pub const ROW_FLAG_HALF_TRANSLATION: u8 = 0x01;
+
+/// Header flag bits understood by this reader.
+pub const SUPPORTED_HEADER_FLAGS: u16 = HEADER_FLAG_HALF_TRANSLATIONS;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Span {
     pub start: u64,
@@ -55,6 +68,7 @@ impl RecordKind {
 pub struct Header {
     pub units_per_em: u16,
     pub records: u32,
+    pub flags: u16,
     pub total_bytes: u64,
     pub directory_crc: u32,
 }
@@ -78,18 +92,20 @@ impl Header {
         if crc32(&bytes[..28]) != stored_crc {
             return Err(Fault::new(Code::Checksum, "header CRC mismatch").at(28));
         }
-        if declared_row_width != DIRECTORY_ROW as u16 || flags != 0 {
+        if declared_row_width != DIRECTORY_ROW as u16 {
             return Err(Fault::new(Code::Version, "unsupported directory layout").at(12));
+        }
+        if flags & !SUPPORTED_HEADER_FLAGS != 0 {
+            return Err(Fault::new(Code::Version, "unsupported header flags").at(14));
         }
         if !(16..=16_384).contains(&units_per_em) {
             return Err(Fault::new(Code::Header, "design units must be in 16..=16384").at(6));
         }
-        Ok(Self {
-            units_per_em,
-            records,
-            total_bytes,
-            directory_crc,
-        })
+        Ok(Self { units_per_em, records, flags, total_bytes, directory_crc })
+    }
+
+    pub fn half_translations(&self) -> bool {
+        self.flags & HEADER_FLAG_HALF_TRANSLATIONS != 0
     }
 
     pub fn directory_end(self) -> u64 {
@@ -104,7 +120,7 @@ pub fn build_header(header: Header) -> Vec<u8> {
     bytes.extend(header.units_per_em.to_le_bytes());
     bytes.extend(header.records.to_le_bytes());
     bytes.extend((DIRECTORY_ROW as u16).to_le_bytes());
-    bytes.extend(0_u16.to_le_bytes());
+    bytes.extend(header.flags.to_le_bytes());
     bytes.extend(header.total_bytes.to_le_bytes());
     bytes.extend(header.directory_crc.to_le_bytes());
     bytes.extend(crc32(&bytes).to_le_bytes());

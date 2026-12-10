@@ -47,7 +47,10 @@ impl Entry {
                 return;
             }
         }
-        self.local_fault = if self.row.flags != 0 || self.row.reserved_before != 0 {
+        let supported_flags = self.row.flags == 0
+            || (self.row.flags == crate::wire::ROW_FLAG_HALF_TRANSLATION
+                && self.row.kind == RecordKind::Compound as u8);
+        self.local_fault = if !supported_flags || self.row.reserved_before != 0 {
             Some(self.error(Code::Version, 5, "unsupported record flags"))
         } else if self.row.reserved_after != 0 {
             Some(self.error(Code::Version, 24, "reserved record field is nonzero"))

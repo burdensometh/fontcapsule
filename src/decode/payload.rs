@@ -2,7 +2,13 @@ use super::DecodeLimits;
 use crate::authoring::{Component, Contour, Glyph, Point, Segment};
 use crate::wire::{Code, Cursor, Fault, RecordKind, Result};
 
-pub(super) fn parse(bytes: &[u8], base: u64, kind: RecordKind, limits: DecodeLimits) -> Result<Glyph> {
+pub(super) fn parse(
+    bytes: &[u8],
+    base: u64,
+    kind: RecordKind,
+    half_translations: bool,
+    limits: DecodeLimits,
+) -> Result<Glyph> {
     let mut reader = Cursor::new(bytes, base);
     if reader.byte()? != (0xa0 | kind as u8) {
         return Err(Fault::new(Code::Kind, "record marker disagrees with directory kind").at(base));
@@ -10,7 +16,7 @@ pub(super) fn parse(bytes: &[u8], base: u64, kind: RecordKind, limits: DecodeLim
     let glyph = match kind {
         RecordKind::Empty => Glyph::Empty,
         RecordKind::Outline => outline(&mut reader, limits)?,
-        RecordKind::Compound => compound(&mut reader, limits)?,
+        RecordKind::Compound => compound(&mut reader, half_translations, limits)?,
     };
     reader.finish()?;
     Ok(glyph)
@@ -92,7 +98,11 @@ fn delta(reader: &mut Cursor<'_>, previous: &mut Point) -> Result<Point> {
     Ok(point)
 }
 
-fn compound(reader: &mut Cursor<'_>, limits: DecodeLimits) -> Result<Glyph> {
+fn compound(
+    reader: &mut Cursor<'_>,
+    half_translations: bool,
+    limits: DecodeLimits,
+) -> Result<Glyph> {
     let parts = count(reader, limits.parts_per_record, 5, "component count")?;
     let mut references = Vec::with_capacity(parts);
     for _ in 0..parts {
@@ -100,8 +110,27 @@ fn compound(reader: &mut Cursor<'_>, limits: DecodeLimits) -> Result<Glyph> {
         let target = reader.unsigned()?;
         let scale_x = reader.signed()?;
         let scale_y = reader.signed()?;
-        let translation = Point::new(reader.signed()?, reader.signed()?);
-        let component = Component { target, scale_x, scale_y, translation };
+        let translation_x = reader.signed()?;
+        let translation_y = reader.signed()?;
+        // Baseline records store integer design units. Flagged records store
+        // signed counts of half design units (twice the displacement).
+        let component = if half_translations {
+            Component::with_half_translation(
+                target,
+                scale_x,
+                scale_y,
+                translation_x,
+                translation_y,
+            )
+        } else {
+            Component {
+                target,
+                scale_x,
+                scale_y,
+                translation: Point::new(translation_x, translation_y),
+                translation_half: Point::ORIGIN,
+            }
+        };
         component.validate().map_err(|fault| fault.at(offset))?;
         references.push(component);
     }

@@ -4,7 +4,9 @@ mod format;
 
 pub use cursor::{crc32, encode_signed, encode_unsigned, Cursor};
 pub use format::{
-    build_header, DirectoryRow, Header, RecordKind, Span, DIRECTORY_ROW, HEADER_LEN, MAGIC,
+    build_header, DirectoryRow, Header, RecordKind, Span, DIRECTORY_ROW,
+    HEADER_FLAG_HALF_TRANSLATIONS, HEADER_LEN, MAGIC, ROW_FLAG_HALF_TRANSLATION,
+    SUPPORTED_HEADER_FLAGS,
 };
 
 use std::fmt;

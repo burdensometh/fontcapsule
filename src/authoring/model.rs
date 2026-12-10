@@ -130,12 +130,21 @@ impl Contour {
 }
 
 /// Multipliers are signed thousandths. The root interval is centered on the origin.
+///
+/// A translation is stored as a whole-design-unit [`Point`] plus a signed half-unit
+/// remainder in [`Component::translation_half`]. For each axis the remainder is
+/// exactly `-1`, `0` or `1` and the full displacement in half design units is
+/// `2 * translation.x + translation_half.x`. This lets paired mirror components
+/// keep a 0.5 design-unit offset through encoding, reopening and nested transforms
+/// while every legacy integer translation keeps `translation_half` at zero.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Component {
     pub target: GlyphId,
     pub scale_x: i32,
     pub scale_y: i32,
     pub translation: Point,
+    /// Signed half-unit remainder per axis, each coordinate in `-1..=1`.
+    pub translation_half: Point,
 }
 
 impl Component {
@@ -145,7 +154,33 @@ impl Component {
             scale_x: 1000,
             scale_y: 1000,
             translation: Point::ORIGIN,
+            translation_half: Point::ORIGIN,
         }
+    }
+
+    /// Build a component whose translation is given as signed counts of half design
+    /// units (`twice = 2 * design_units`), using the canonical whole/remainder
+    /// decomposition. Integer translations therefore have a zero remainder.
+    pub fn with_half_translation(
+        target: GlyphId,
+        scale_x: i32,
+        scale_y: i32,
+        translation_twice_x: i32,
+        translation_twice_y: i32,
+    ) -> Self {
+        let (translation, translation_half) = decompose_half_point(
+            translation_twice_x,
+            translation_twice_y,
+        );
+        Self { target, scale_x, scale_y, translation, translation_half }
+    }
+
+    /// The full translation as signed counts of half design units per axis.
+    pub fn translation_twice(self) -> Point {
+        Point::new(
+            self.translation.x * 2 + self.translation_half.x,
+            self.translation.y * 2 + self.translation_half.y,
+        )
     }
 
     pub fn validate(self) -> Result<()> {
@@ -160,7 +195,104 @@ impl Component {
         {
             return Err(Fault::new(Code::Coordinate, "component scale must be nonzero and bounded"));
         }
-        self.translation.validate()
+        self.translation.validate()?;
+        for value in [self.translation_half.x, self.translation_half.y] {
+            if !(-1..=1).contains(&value) {
+                return Err(Fault::new(
+                    Code::Shape,
+                    "half translation remainder must be -1, 0 or 1",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Split a signed half-design-unit count into the truncating whole design unit and
+/// the signed half remainder (`remainder` has the dividend's sign).
+fn decompose_half_point(twice_x: i32, twice_y: i32) -> (Point, Point) {
+    (
+        Point::new(twice_x / 2, twice_y / 2),
+        Point::new(twice_x % 2, twice_y % 2),
+    )
+}
+
+/// Parse a recipe translation word at half-design-unit resolution.
+///
+/// Accepts canonical integers (`-8`, `0`, `10`) and exact half values (`0.5`,
+/// `-0.5`, `1.5`, `-1.5`, `.5`, `+2.5`). Returns the signed count of half units,
+/// i.e. twice the design-unit displacement.
+pub fn parse_half_count(word: &str) -> Result<i32> {
+    let bytes = word.as_bytes();
+    if bytes.is_empty() {
+        return Err(Fault::new(Code::Input, "expected a half-unit translation"));
+    }
+    let (sign, rest) = match bytes[0] {
+        b'-' => (-1_i64, &word[1..]),
+        b'+' => (1_i64, &word[1..]),
+        _ => (1_i64, word),
+    };
+    if rest.is_empty() {
+        return Err(Fault::new(Code::Input, format!("invalid half-unit translation {word:?}")));
+    }
+    let (integer_part, fractional_part) = match rest.split_once('.') {
+        Some((integer, fraction)) => (integer, Some(fraction)),
+        None => (rest, None),
+    };
+    let whole = if integer_part.is_empty() {
+        0_i64
+    } else {
+        if !integer_part.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(Fault::new(Code::Input, format!("invalid half-unit translation {word:?}")));
+        }
+        integer_part
+            .parse::<i64>()
+            .map_err(|_| Fault::new(Code::Input, format!("half-unit translation {word:?} out of range")))?
+    };
+    let mut twice = whole
+        .checked_mul(2)
+        .ok_or_else(|| Fault::new(Code::Input, format!("half-unit translation {word:?} out of range")))?;
+    if let Some(fraction) = fractional_part {
+        if fraction.is_empty() || !fraction.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(Fault::new(Code::Input, format!("invalid half-unit translation {word:?}")));
+        }
+        // Only exact halves are representable: a single `5`, or trailing-zero
+        // forms such as `1.50`. Anything finer is rejected rather than rounded.
+        let digits = fraction.trim_end_matches('0');
+        match digits {
+            "" => {}
+            "5" => {
+                twice = twice
+                    .checked_add(1)
+                    .ok_or_else(|| Fault::new(Code::Input, format!("half-unit translation {word:?} out of range")))?;
+            }
+            _ => {
+                return Err(Fault::new(
+                    Code::Input,
+                    format!("translation {word:?} is not an exact whole or half design unit"),
+                ));
+            }
+        }
+    }
+    let value = sign
+        .checked_mul(twice)
+        .and_then(|value| i32::try_from(value).ok())
+        .ok_or_else(|| Fault::new(Code::Input, format!("half-unit translation {word:?} out of i32 range")))?;
+    Ok(value)
+}
+
+/// Canonical text form of a signed half-design-unit count: integers stay integer
+/// (`2 -> "1"`) and odd counts render with one `.5` digit (`1 -> "0.5"`,
+/// `-3 -> "-1.5"`).
+pub fn format_half_count(twice: i32) -> String {
+    let magnitude = i64::from(twice).unsigned_abs();
+    let whole = magnitude / 2;
+    let half = magnitude % 2;
+    let sign = if twice < 0 { "-" } else { "" };
+    if half == 0 {
+        format!("{sign}{whole}")
+    } else {
+        format!("{sign}{whole}.5")
     }
 }
 

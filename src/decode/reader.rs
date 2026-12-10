@@ -1,6 +1,8 @@
 use super::{payload, Entry, Index};
 use crate::authoring::Glyph;
-use crate::wire::{crc32, Code, Fault, Header, Result, HEADER_LEN};
+use crate::wire::{
+    crc32, Code, Fault, Header, Result, HEADER_LEN, ROW_FLAG_HALF_TRANSLATION,
+};
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
@@ -127,7 +129,10 @@ impl<R: Read + Seek> Package<R> {
     pub fn load(&mut self, id: u32, meter: &mut PayloadMeter) -> Result<Glyph> {
         let entry = self.entry(id)?.clone();
         let bytes = self.read_payload(&entry, meter)?;
-        payload::parse(&bytes, entry.row.offset, entry.kind()?, self.limits)
+        let kind = entry.kind()?;
+        let half_translations = self.index.header.half_translations()
+            || entry.row.flags & ROW_FLAG_HALF_TRANSLATION != 0;
+        payload::parse(&bytes, entry.row.offset, kind, half_translations, self.limits)
             .map_err(|fault| fault.glyph(id))
     }
 
